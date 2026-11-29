@@ -69,6 +69,7 @@
 ### docs：
 
   - [[#1179](https://github.com/apache/incubator-seata-go/issues/1179)] fix README install command to use the `/v2` module path (`go get seata.apache.org/seata-go/v2@latest`) and correct broken release/issue/PR-template links
+  - [[#1250](https://github.com/apache/incubator-seata-go/pull/1250)] correct the contribution branch and document private vulnerability reporting
 
 ### contributors:
 
