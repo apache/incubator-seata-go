@@ -28,6 +28,7 @@ import (
 	"github.com/bluele/gcache"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
@@ -95,10 +96,16 @@ func (xaManager *XAResourceManager) closeTimeoutXAConnections(now time.Time) {
 		if !ok {
 			return true
 		}
-		if source.IsShouldBeHeld() {
+		// Held connections are kept for phase 2 only on engines that require the
+		// same session to complete it (MySQL before 8.0.29 and MariaDB). Oracle
+		// can complete a prepared branch from another session, so its held
+		// connections must still be reclaimed after the hold time. Otherwise an
+		// in-doubt branch would occupy an Oracle session forever.
+		if source.IsShouldBeHeld() && source.GetDbType() != types.DBTypeOracle {
 			return true
 		}
 
+		source.keeperMu.Lock()
 		source.GetKeeper().Range(func(key, value any) bool {
 			connectionXA, isConnectionXA := value.(*XAConn)
 			if !isConnectionXA {
@@ -113,6 +120,7 @@ func (xaManager *XAResourceManager) closeTimeoutXAConnections(now time.Time) {
 			}
 			return true
 		})
+		source.keeperMu.Unlock()
 		return true
 	})
 }

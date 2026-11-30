@@ -574,12 +574,49 @@ func TestXAResourceManager_BranchRollback_FailsWhenCommittedStatusIsCached(t *te
 	assert.Contains(t, err.Error(), "already committed")
 }
 
-func TestXAResourceManager_CloseTimeoutXAConnections_SkipsHeldOraclePreparedConnection(t *testing.T) {
+func TestXAResourceManager_CloseTimeoutXAConnections_ReclaimsHeldOraclePreparedConnection(t *testing.T) {
+	// prepare 之后 TC 不再下发二阶段时，保留的连接必须在 TwoPhaseHoldTime 之后回收，
+	// 否则未决分支会一直占用一个 Oracle 会话。
 	xaID := XaIdBuild("timeout-xid", 31)
 	targetConn := &closeTrackingConn{}
 	dbResource := &DBResource{
 		resourceID:   "resource-timeout",
 		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+			txCtx: &types.TransactionContext{
+				XID: xaID.GetGlobalXid(),
+			},
+		},
+		xaBranchXid: xaID,
+		prepareTime: time.Now().Add(-2 * time.Second),
+		isConnKept:  true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{
+		config: XAConfig{TwoPhaseHoldTime: time.Second},
+	}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	manager.closeTimeoutXAConnections(time.Now())
+
+	held, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Nil(t, held)
+	assert.Equal(t, 1, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_CloseTimeoutXAConnections_StillSkipsHeldMySQLPreparedConnection(t *testing.T) {
+	xaID := XaIdBuild("timeout-mysql-xid", 33)
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-timeout-mysql",
+		dbType:       types.DBTypeMySQL,
 		shouldBeHeld: true,
 	}
 	heldConn := &XAConn{

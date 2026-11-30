@@ -85,7 +85,15 @@ func (c *XAConn) detachHeldConnection(ctx context.Context) error {
 		return err
 	}
 
-	c.storeHeldConnectionCopy()
+	// The two-phase timeout checker may have reclaimed this branch while the
+	// wrapper sat idle in the pool. Do not put the copy back in that case, or
+	// the reclaimed prepared connection would be resurrected in the keeper.
+	c.res.keeperMu.Lock()
+	if _, held := c.res.Lookup(c.xaBranchXid.String()); held {
+		c.storeHeldConnectionCopy()
+	}
+	c.res.keeperMu.Unlock()
+
 	c.Conn.targetConn = replacementConn
 	c.resetWrapperState()
 	return nil
@@ -237,6 +245,7 @@ func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 		return nil, c.cleanXABeginFailure(tx, err, previousAutoCommit, previousTxCtx)
 	}
 	c.xaActive = true
+	c.rollBacked = false
 
 	return &XATx{tx: tx.(*Tx)}, nil
 }
@@ -571,6 +580,10 @@ func (c *XAConn) Rollback(ctx context.Context) error {
 		return fmt.Errorf("should NOT rollback on an inactive session")
 	}
 
+	// Capture the branch ID before cleanup can clear the branch XID.
+	branchID := c.xaBranchXid.GetBranchId()
+
+	var rollbackErr error
 	if !c.rollBacked {
 		endFlag := c.rollbackEndFlag()
 		if err := c.xaResource.End(ctx, c.xaBranchXid.String(), endFlag); err != nil {
@@ -579,18 +592,32 @@ func (c *XAConn) Rollback(ctx context.Context) error {
 				log.Infof("XA branch already ended, continuing with rollback for xid: %s", c.txCtx.XID)
 				// Already ended, continue with rollback
 			} else {
-				return c.rollbackEndErrorHandle(endFlag, err)
+				rollbackErr = err
 			}
 		}
 
 		// Then perform XA rollback
-		if c.XaRollback(ctx, c.xaBranchXid) != nil {
-			c.cleanXABranchContext()
-			return c.rollbackErrorHandle(endFlag)
+		if err := c.XaRollback(ctx, c.xaBranchXid); err != nil {
+			// The branch may still be open; do not return this connection to the pool.
+			c.invalidate()
+			// A failed phase-1 rollback must also drop the held connection so
+			// database/sql closes the invalid physical connection. Phase-2
+			// rollback keeps the keeper entry for a retry instead.
+			c.releaseIfNecessary()
+			if rollbackErr != nil {
+				rollbackErr = errors.Join(rollbackErr, err)
+			} else {
+				rollbackErr = err
+			}
+		} else {
+			c.rollBacked = true
 		}
-		c.rollBacked = true
 	}
 	c.cleanXABranchContext()
+
+	if rollbackErr != nil {
+		return c.rollbackErrorHandle(branchID, rollbackErr)
+	}
 
 	return nil
 }
@@ -602,34 +629,8 @@ func (c *XAConn) rollbackEndFlag() int {
 	return xa.TMFail
 }
 
-func (c *XAConn) rollbackErrorHandle(endFlag int) error {
-	return fmt.Errorf("failed to end(%s) xa branch on [%v] - [%v]", xaEndFlagName(endFlag), c.txCtx.XID, c.xaBranchXid.GetBranchId())
-}
-
-func (c *XAConn) rollbackEndErrorHandle(endFlag int, endErr error) error {
-	err := errors.Join(c.rollbackErrorHandle(endFlag), endErr)
-	if c.xaDBType() != types.DBTypeOracle {
-		return err
-	}
-	if targetErr := c.finishTargetTx(false); targetErr != nil {
-		err = errors.Join(err, fmt.Errorf("failed to rollback target transaction after XA end failure: %w", targetErr))
-	}
-	c.releaseIfNecessary()
-	c.cleanXABranchContext()
-	return err
-}
-
-func xaEndFlagName(flag int) string {
-	switch flag {
-	case xa.TMSuccess:
-		return "TMSUCCESS"
-	case xa.TMFail:
-		return "TMFAIL"
-	case xa.TMSuspend:
-		return "TMSUSPEND"
-	default:
-		return fmt.Sprintf("%d", flag)
-	}
+func (c *XAConn) rollbackErrorHandle(branchID uint64, cause error) error {
+	return fmt.Errorf("failed to rollback xa branch on [%v] - [%v]: %w", c.txCtx.XID, branchID, cause)
 }
 
 func (c *XAConn) Commit(ctx context.Context) error {
@@ -727,6 +728,9 @@ func (c *XAConn) CloseForce() error {
 }
 
 func (c *XAConn) XaCommit(ctx context.Context, xaXid XAXid) error {
+	c.lockKeeper()
+	defer c.unlockKeeper()
+
 	err := c.xaResource.Commit(ctx, xaXid.String(), false)
 	if c.isBranchCommitted(err) {
 		c.finishCompletedTargetTx(true)
@@ -741,6 +745,9 @@ func (c *XAConn) XaRollbackByBranchId(ctx context.Context, xaXid XAXid) error {
 }
 
 func (c *XAConn) XaRollback(ctx context.Context, xaXid XAXid) error {
+	c.lockKeeper()
+	defer c.unlockKeeper()
+
 	err := c.xaResource.Rollback(ctx, xaXid.String())
 	if c.isBranchRollbacked(err) {
 		c.finishCompletedTargetTx(false)
@@ -748,6 +755,20 @@ func (c *XAConn) XaRollback(ctx context.Context, xaXid XAXid) error {
 		c.finishCompletedTargetTx(true)
 	}
 	return err
+}
+
+// lockKeeper serializes phase-2 XA calls with the two-phase timeout checker so a
+// prepared connection cannot be force-closed while it is in use.
+func (c *XAConn) lockKeeper() {
+	if c.res != nil {
+		c.res.keeperMu.Lock()
+	}
+}
+
+func (c *XAConn) unlockKeeper() {
+	if c.res != nil {
+		c.res.keeperMu.Unlock()
+	}
 }
 
 func (c *XAConn) isBranchCommitted(err error) bool {
