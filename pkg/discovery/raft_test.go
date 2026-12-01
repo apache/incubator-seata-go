@@ -183,6 +183,16 @@ func TestLookupIncludesServiceGroupInMissingClusterError(t *testing.T) {
 	require.EqualError(t, err, "cluster doesn't exist for serviceGroup=missing_tx_group")
 }
 
+func TestRaftLookupRejectsInvalidBootstrapAddresses(t *testing.T) {
+	service := NewRaftRegistryService(newTestServiceConfig(), newTestRegistryConfig("missing-port,127.0.0.1:not-a-port"))
+	defer service.Close()
+
+	_, err := service.Lookup("default_tx_group")
+	require.EqualError(t, err, "invalid service group/key: default_tx_group")
+	_, cached := service.loadInitAddresses("default")
+	require.False(t, cached)
+}
+
 func TestRaftLookupRetriesBootstrapAfterFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -209,7 +219,10 @@ func TestRaftLookupRetriesBootstrapAfterFailure(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			service := NewRaftRegistryService(newTestServiceConfig(), newTestRegistryConfig(server.Listener.Addr().String()))
+			seeds := " missing-port, 127.0.0.1:not-a-port, " + server.Listener.Addr().String()
+			config := newTestRegistryConfig(server.Listener.Addr().String())
+			config.Raft.ServerAddr = seeds
+			service := NewRaftRegistryService(newTestServiceConfig(), config)
 			defer service.Close()
 
 			_, err := service.Lookup("default_tx_group")
