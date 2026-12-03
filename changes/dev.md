@@ -33,6 +33,7 @@
 ### bugfix：
 
   - [[#1176](https://github.com/apache/incubator-seata-go/issues/1176)] store TM createTime as time.Time so sub-second timeouts are not treated as expired immediately
+  - upgrade pgx, gRPC, protobuf, WebSocket, logrus, and x/crypto dependencies to address security advisories while preserving Go 1.20 support
   - route transactions to their IPv6 coordinator when the transaction ID and connection use different IPv6 address formats
   - [[#1197](https://github.com/apache/incubator-seata-go/pull/1197)] prevent XA rollback errors from panicking after branch cleanup, discard connections after failed rollback, and reset rollback state when a pooled connection starts a new branch
   - [[#128](https://github.com/apache/incubator-seata-go/issues/128)] re-register cached RM resources after remoting sessions reconnect
@@ -69,7 +70,9 @@
 
 ### docs：
 
+  - [[#1248](https://github.com/apache/incubator-seata-go/pull/1248)] identify the incubating project in the repository introduction
   - [[#1179](https://github.com/apache/incubator-seata-go/issues/1179)] fix README install command to use the `/v2` module path (`go get seata.apache.org/seata-go/v2@latest`) and correct broken release/issue/PR-template links
+  - [[#1250](https://github.com/apache/incubator-seata-go/pull/1250)] correct the contribution branch and document private vulnerability reporting
 
 ### contributors:
 
