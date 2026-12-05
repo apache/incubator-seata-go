@@ -30,9 +30,11 @@
   - support PostgreSQL XA via pgx driver
   - [[#1116](https://github.com/apache/incubator-seata-go/issues/1116)] first-stage Oracle XA support via DBMS_XA (`seata-xa-oracle` driver, go-ora); XA recover not supported yet — in-doubt branches must be resolved manually via DBA_XA_TRANSACTIONS
   - [[#1130](https://github.com/apache/incubator-seata-go/issues/1130)] support MySQL multi-value INSERT in AT mode for composite and mixed primary keys
+  - [[#1231](https://github.com/apache/incubator-seata-go/pull/1231)] add a standard-library-only metrics abstraction, a concurrent compact registry, and a no-op registry for opt-in seata-go instrumentation
 
 ### bugfix：
 
+  - prevent a panic when a Saga local service receives a null integer argument
   - upgrade pgx, gRPC, protobuf, WebSocket, logrus, and x/crypto dependencies to address security advisories while preserving Go 1.20 support
   - route transactions to their IPv6 coordinator when the transaction ID and connection use different IPv6 address formats
   - [[#1197](https://github.com/apache/incubator-seata-go/pull/1197)] prevent XA rollback errors from panicking after branch cleanup, discard connections after failed rollback, and reset rollback state when a pooled connection starts a new branch
@@ -59,6 +61,7 @@
 
 ### optimize：
 
+  - preallocate Getty write buffers using the encoded frame size to reduce allocations
   - [[#125](https://github.com/apache/incubator-seata-go/pull/125)] optimize named for the resource manager api and tcc resource
 
 ### test:
