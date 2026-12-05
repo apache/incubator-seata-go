@@ -24,7 +24,7 @@
 
 ## What is Seata-go?
 
-Apache Seata(incubating) is a very mature distributed transaction framework, and is the de facto standard platform for distributed transaction technology in the Java field. Seata-go is the implementation version of go language in Seata multilingual ecosystem, which realizes the interoperability between Java and Go, so that Go developers can also use seata-go to realize distributed transactions. Please visit the [official website of Seata](https://seata.apache.org/) to view the quick start and documentation.
+Seata-go is the Go implementation of [Apache Seata (incubating)](https://seata.apache.org/). Go and Java services can participate in the same distributed transaction. See the [incubation disclaimer](DISCLAIMER).
 
 The principle of seata-go is consistent with that of Seata-java, which is composed of TM, RM and TC. The functions of TC are reused in Java, and the functions of TM and RM have been connected with Seata-java.
 ### Distributed Transaction Problem in Microservices
