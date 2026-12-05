@@ -30,6 +30,7 @@
   - support PostgreSQL XA via pgx driver
   - [[#1116](https://github.com/apache/incubator-seata-go/issues/1116)] first-stage Oracle XA support via DBMS_XA (`seata-xa-oracle` driver, go-ora); XA recover not supported yet — in-doubt branches must be resolved manually via DBA_XA_TRANSACTIONS
   - [[#1130](https://github.com/apache/incubator-seata-go/issues/1130)] support MySQL multi-value INSERT in AT mode for composite and mixed primary keys
+  - [[#1231](https://github.com/apache/incubator-seata-go/pull/1231)] add a standard-library-only metrics abstraction, a concurrent compact registry, and a no-op registry for opt-in seata-go instrumentation
 
 ### bugfix：
 
