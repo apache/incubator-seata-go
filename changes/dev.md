@@ -59,9 +59,12 @@
 
 ### optimize：
 
+  - preallocate Getty write buffers using the encoded frame size to reduce allocations
   - [[#125](https://github.com/apache/incubator-seata-go/pull/125)] optimize named for the resource manager api and tcc resource
 
 ### test:
+
+  - [[#1245](https://github.com/apache/incubator-seata-go/issues/1245)] use an ASF-approved Docker Buildx action for integration tests
 
   - [[#958](https://github.com/apache/incubator-seata-go/issues/958)] improve test coverage for pkg/rm/tcc/fence/store/db/sql (100%)
   - [[#957](https://github.com/apache/incubator-seata-go/issues/957)] improve test coverage for pkg/rm/tcc/fence/handler (84.5%)
@@ -71,6 +74,9 @@
 
 ### docs：
 
+  - [[#1243](https://github.com/apache/incubator-seata-go/issues/1243)] retain the upstream GitHub license for the CodeQL starter workflow
+
+  - correct Go-derived source attribution, restore license checks for GitHub configuration, propagate dependency-license check failures, and direct users to approved releases
   - [[#1248](https://github.com/apache/incubator-seata-go/pull/1248)] identify the incubating project in the repository introduction
   - [[#1179](https://github.com/apache/incubator-seata-go/issues/1179)] fix README install command to use the `/v2` module path (`go get seata.apache.org/seata-go/v2@latest`) and correct broken release/issue/PR-template links
   - [[#1250](https://github.com/apache/incubator-seata-go/pull/1250)] correct the contribution branch and document private vulnerability reporting
