@@ -272,6 +272,23 @@ func TestBaseUndoLogManager_getSerializer(t *testing.T) {
 	}
 }
 
+func TestBaseUndoLogManager_BatchDeleteUndoLogExecError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	deleteErr := errors.New("lock wait timeout")
+	mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().
+		WithArgs("xid", int64(1)).WillReturnError(deleteErr)
+
+	err = NewBaseUndoLogManager().BatchDeleteUndoLog([]string{"xid"}, []int64{1}, conn)
+	require.ErrorIs(t, err, deleteErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestBaseUndoLogManager_getBatchDeleteUndoLogSql(t *testing.T) {
 	manager := NewBaseUndoLogManager()
 
