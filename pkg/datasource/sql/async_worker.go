@@ -83,7 +83,6 @@ type AsyncWorker struct {
 
 	branchCommitTotal          prometheus.Counter
 	doBranchCommitFailureTotal prometheus.Counter
-	receiveChanLength          prometheus.Gauge
 	rePutBackToQueue           prometheus.Counter
 	droppedNoResourceID        prometheus.Counter
 	capacityRejectedTotal      *prometheus.CounterVec
@@ -104,7 +103,8 @@ func NewAsyncWorker(ctx context.Context, prom prometheus.Registerer, conf AsyncW
 	// Reserve one batch for other resources even when one resource exhausts its capacity.
 	asyncWorker.pendingLimit = asyncWorker.perResourceLimit + asyncWorker.batchLimit
 	asyncWorker.pendingByResource = make(map[string]int)
-	asyncWorker.commitQueue = make(chan phaseTwoContext, asyncWorker.conf.ReceiveChanSize)
+	commitQueue := make(chan phaseTwoContext, conf.ReceiveChanSize)
+	asyncWorker.commitQueue = commitQueue
 	asyncWorker.resourceMgr = sourceManager
 	asyncWorker.commitWorker = fanout.New("asyncWorker",
 		fanout.WithWorker(asyncWorker.conf.CommitWorkerCount),
@@ -119,9 +119,11 @@ func NewAsyncWorker(ctx context.Context, prom prometheus.Registerer, conf AsyncW
 		Name: "async_worker_branch_commit_failure_total",
 		Help: "the total count of branch commit failure count",
 	})
-	asyncWorker.receiveChanLength = promauto.With(prom).NewGauge(prometheus.GaugeOpts{
+	promauto.With(prom).NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "async_worker_receive_channel_length",
 		Help: "the current length of the receive channel size",
+	}, func() float64 {
+		return float64(len(commitQueue))
 	})
 	asyncWorker.rePutBackToQueue = promauto.With(prom).NewCounter(prometheus.CounterOpts{
 		Name: "async_worker_commit_failure_retry_counter",
@@ -189,8 +191,6 @@ func (aw *AsyncWorker) BranchCommit(ctx context.Context, req rm.BranchResource) 
 		aw.releaseCleanupSlots(map[string]int{req.ResourceId: 1})
 		return branch.BranchStatusPhasetwoCommitFailedRetryable, ctx.Err()
 	}
-
-	aw.receiveChanLength.Set(float64(len(aw.commitQueue)))
 
 	return branch.BranchStatusPhasetwoCommitted, nil
 }

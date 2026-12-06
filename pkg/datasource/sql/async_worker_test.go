@@ -22,6 +22,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,37 @@ func TestAsyncWorker_Lifecycle(t *testing.T) {
 
 	// Give it some time to exit (though we can't verify it easily without exposing internal state)
 	time.Sleep(50 * time.Millisecond)
+}
+
+func TestAsyncWorker_ReceiveQueueLength(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	worker := NewAsyncWorker(ctx, registry, AsyncWorkerConfig{
+		BufferLimit:            2,
+		BufferCleanInterval:    time.Hour,
+		ReceiveChanSize:        1,
+		CommitWorkerCount:      1,
+		CommitWorkerBufferSize: 1,
+	}, nil)
+	cancel()
+	// Wait for run to stop so the test can control when the queue drains.
+	require.Eventually(t, func() bool {
+		return errors.Is(worker.commitWorker.Do(context.Background(), nil), context.Canceled)
+	}, time.Second, 5*time.Millisecond)
+
+	const metricName = "async_worker_receive_channel_length"
+	checkQueueLength := func(want int) {
+		t.Helper()
+		expected := fmt.Sprintf("# HELP %s the current length of the receive channel size\n# TYPE %s gauge\n%s %d\n",
+			metricName, metricName, metricName, want)
+		require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected), metricName))
+	}
+
+	_, err := worker.BranchCommit(context.Background(), rm.BranchResource{Xid: "xid", BranchId: 1, ResourceId: "resource"})
+	require.NoError(t, err)
+	checkQueueLength(1)
+	<-worker.commitQueue
+	checkQueueLength(0)
 }
 
 func TestAsyncWorker_RetryDoesNotBlockNextTask(t *testing.T) {
@@ -219,7 +251,6 @@ func TestAsyncWorker_CanceledEnqueueReleasesCapacity(t *testing.T) {
 		pendingLimit:           2,
 		perResourceLimit:       1,
 		branchCommitTotal:      prometheus.NewCounter(prometheus.CounterOpts{Name: "commits"}),
-		receiveChanLength:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "queue_length"}),
 		pendingBranchesGauge:   prometheus.NewGauge(prometheus.GaugeOpts{Name: "pending"}),
 		pendingByResourceGauge: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "pending_by_resource"}, []string{"resource"}),
 	}
