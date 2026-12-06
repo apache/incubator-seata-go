@@ -34,6 +34,7 @@
 
 ### bugfix：
 
+  - stop Saga HTTP retries promptly when the caller's context is cancelled or its deadline expires
   - honor `BackoffRate` in Saga retry definitions while accepting the legacy `BackoffInterval` field
   - prevent a panic when a Saga local service receives a null integer argument
   - upgrade pgx, gRPC, protobuf, WebSocket, logrus, and x/crypto dependencies to address security advisories while preserving Go 1.20 support
