@@ -20,8 +20,11 @@ package invoker
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -139,6 +142,97 @@ func TestHTTPInvokerAsyncInvoke(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return called.Load()
 	}, 500*time.Millisecond, 10*time.Millisecond)
+}
+
+type retryRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f retryRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestHTTPInvokerRetryCancellation(t *testing.T) {
+	tests := []struct {
+		name           string
+		cancelBefore   bool
+		deadline       bool
+		transportError bool
+	}{
+		{name: "already cancelled", cancelBefore: true},
+		{name: "cancel after HTTP failure"},
+		{name: "cancel after transport failure", transportError: true},
+		{name: "deadline during retry", deadline: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tt.deadline {
+				ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+			if tt.cancelBefore {
+				cancel()
+			}
+
+			attempted := make(chan struct{})
+			var attempts atomic.Int32
+			client := &http.Client{Transport: retryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					close(attempted)
+				}
+				if tt.transportError {
+					return nil, errors.New("fail")
+				}
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Body:       io.NopCloser(strings.NewReader("fail")),
+					Header:     make(http.Header),
+				}, nil
+			})}
+			invoker := NewHTTPInvoker()
+			invoker.RegisterClient("test", NewHTTPClient("test", "http://example.invalid/", client))
+			task := newHTTPServiceTaskStateWithRetry()
+			retry := task.Retry()[0].(*state.RetryImpl)
+			retry.SetIntervalSecond(2)
+			retry.SetMaxAttempt(1)
+			done := make(chan error, 1)
+			go func() {
+				_, err := invoker.Invoke(ctx, nil, task)
+				done <- err
+			}()
+			if !tt.cancelBefore && !tt.deadline {
+				select {
+				case <-attempted:
+					cancel()
+				case <-time.After(time.Second):
+					t.Fatal("HTTP request was not attempted")
+				}
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ctx.Err()) {
+					t.Fatalf("Invoke error = %v, want %v", err, ctx.Err())
+				}
+			case <-time.After(time.Second):
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Error("Invoke did not finish after the retry interval")
+				}
+				t.Fatal("Invoke did not stop promptly when its context ended")
+			}
+			wantAttempts := int32(1)
+			if tt.cancelBefore {
+				wantAttempts = 0
+			}
+			if got := attempts.Load(); got != wantAttempts {
+				t.Errorf("HTTP attempts = %d, want %d", got, wantAttempts)
+			}
+		})
+	}
 }
 
 func newHTTPServiceTaskState() state.ServiceTaskState {

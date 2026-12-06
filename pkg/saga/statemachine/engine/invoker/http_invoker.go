@@ -110,6 +110,9 @@ func NewHTTPClient(serviceName string, baseURL string, client *http.Client) *HTT
 func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.ServiceTaskStateImpl, input []any) ([]reflect.Value, error) {
 	retryCountMap := make(map[state.Retry]int)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		res, err, shouldRetry := func() (res []reflect.Value, resErr error, shouldRetry bool) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -117,7 +120,7 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 					retry := h.matchRetry(serviceTaskStateImpl, errStr)
 					resErr = errors.New(errStr)
 					if retry != nil {
-						shouldRetry = h.needRetry(serviceTaskStateImpl, retryCountMap, retry, resErr)
+						shouldRetry = h.needRetry(ctx, serviceTaskStateImpl, retryCountMap, retry, resErr)
 					}
 				}
 			}()
@@ -141,7 +144,7 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 			if err != nil {
 				retry := h.matchRetry(serviceTaskStateImpl, err.Error())
 				if retry != nil {
-					return nil, err, h.needRetry(serviceTaskStateImpl, retryCountMap, retry, err)
+					return nil, err, h.needRetry(ctx, serviceTaskStateImpl, retryCountMap, retry, err)
 				}
 				return nil, err, false
 			}
@@ -156,7 +159,7 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 				errStr := fmt.Sprintf("HTTP error: %d - %s", resp.StatusCode, string(body))
 				retry := h.matchRetry(serviceTaskStateImpl, errStr)
 				if retry != nil {
-					return nil, errors.New(errStr), h.needRetry(serviceTaskStateImpl, retryCountMap, retry, err)
+					return nil, errors.New(errStr), h.needRetry(ctx, serviceTaskStateImpl, retryCountMap, retry, err)
 				}
 				return nil, errors.New(errStr), false
 			}
@@ -169,7 +172,10 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 
 		if !shouldRetry {
 			if err != nil {
-				return nil, fmt.Errorf("invoke Service[%s] failed, not satisfy retry config, the last err is %s",
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
+				return nil, fmt.Errorf("invoke Service[%s] failed, not satisfy retry config, the last err is %w",
 					serviceTaskStateImpl.ServiceName(), err)
 			}
 			return res, nil
@@ -192,7 +198,7 @@ func (h *HTTPClientImpl) matchRetry(impl *state.ServiceTaskStateImpl, str string
 	return nil
 }
 
-func (h *HTTPClientImpl) needRetry(impl *state.ServiceTaskStateImpl, countMap map[state.Retry]int, retry state.Retry, err error) bool {
+func (h *HTTPClientImpl) needRetry(ctx context.Context, impl *state.ServiceTaskStateImpl, countMap map[state.Retry]int, retry state.Retry, err error) bool {
 	attempt, exist := countMap[retry]
 	if !exist {
 		countMap[retry] = 0
@@ -214,7 +220,13 @@ func (h *HTTPClientImpl) needRetry(impl *state.ServiceTaskStateImpl, countMap ma
 	log.Warnf("invoke service[%s.%s] failed, will retry after %s millis, current retry count: %s, current err: %s",
 		impl.ServiceName(), impl.ServiceMethod(), currentInterval, attempt, err)
 
-	time.Sleep(time.Duration(currentInterval) * time.Millisecond)
-	countMap[retry] = attempt + 1
-	return true
+	timer := time.NewTimer(time.Duration(currentInterval) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		countMap[retry] = attempt + 1
+		return true
+	}
 }
