@@ -45,7 +45,7 @@ func TestDeflateCompress(t *testing.T) {
 	assert.EqualValues(t, CompressorDeflate, dc.GetCompressorType())
 
 	for _, s := range ts {
-		data := []byte(s.text)
+		var data []byte = []byte(s.text)
 		dataCompressed, _ := dc.Compress(data)
 		ret, _ := dc.Decompress(dataCompressed)
 		assert.EqualValues(t, s.text, string(ret))

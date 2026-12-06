@@ -66,9 +66,6 @@ linters:
           - staticcheck
         text: 'SA1019:'
       - linters:
-          - staticcheck
-        text: 'QF'
-      - linters:
           - errcheck
           - gosec
           - govet

@@ -305,7 +305,7 @@ func selectForUpdateMeta(ctx context.Context, execCtx *types.ExecContext) (types
 func (u *SelectForUpdateExecutor) buildSelectPKSQL(stmt *ast.SelectStmt, meta types.TableMeta) (string, error) {
 	pks := meta.GetPrimaryKeyOnlyName()
 	if len(pks) == 0 {
-		return "", fmt.Errorf("%s needs to contain the primary key", meta.TableName)
+		return "", fmt.Errorf("%s needs to contain the primary key.", meta.TableName)
 	}
 
 	fields := []*ast.SelectField{}

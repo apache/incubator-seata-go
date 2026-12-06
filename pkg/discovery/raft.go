@@ -457,8 +457,7 @@ func (r *RaftRegistryService) acquireClusterMetaData(clusterName, group string) 
 	}
 	defer resp.Body.Close()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
+	if resp.StatusCode == http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		var mr metadata.MetadataResponse
 		if err = json.Unmarshal(body, &mr); err != nil {
@@ -469,7 +468,7 @@ func (r *RaftRegistryService) acquireClusterMetaData(clusterName, group string) 
 		r.publishClusterSnapshotLocked(clusterName)
 		r.stateMu.Unlock()
 		return nil
-	case http.StatusUnauthorized:
+	} else if resp.StatusCode == http.StatusUnauthorized {
 		if err = r.refreshToken(); err != nil {
 			return err
 		}

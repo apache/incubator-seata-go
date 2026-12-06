@@ -116,12 +116,11 @@ func (p *RpcPackageHandler) Read(ss getty.Session, data []byte) (interface{}, in
 		HeadMap:    header.Meta,
 	}
 
-	switch header.MessageType {
-	case message.RequestTypeHeartbeatRequest:
+	if header.MessageType == message.RequestTypeHeartbeatRequest {
 		rpcMessage.Body = message.HeartBeatMessagePing
-	case message.RequestTypeHeartbeatResponse:
+	} else if header.MessageType == message.RequestTypeHeartbeatResponse {
 		rpcMessage.Body = message.HeartBeatMessagePong
-	default:
+	} else {
 		if header.BodyLength > 0 {
 			msg := codec.GetCodecManager().Decode(codec.CodecType(header.CodecType), data[header.HeadLength:])
 			rpcMessage.Body = msg

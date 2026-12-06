@@ -211,7 +211,7 @@ func (m *mysqlTrigger) getIndexes(ctx context.Context, dbName string, tableName 
 			index.NonUnique = true
 		}
 
-		if strings.ToLower(indexName) == "primary" {
+		if "primary" == strings.ToLower(indexName) {
 			index.IType = types.IndexTypePrimaryKey
 		} else if !index.NonUnique {
 			index.IType = types.IndexUnique

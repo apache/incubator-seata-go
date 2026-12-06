@@ -161,10 +161,10 @@ func (m *multiDeleteExecutor) buildBeforeImageSQL() (string, []driver.NamedValue
 		}
 
 		if deleteParser.Limit != nil {
-			return "", nil, fmt.Errorf("multi delete SQL with limit condition is not supported yet")
+			return "", nil, fmt.Errorf("Multi delete SQL with limit condition is not support yet!")
 		}
 		if deleteParser.Order != nil {
-			return "", nil, fmt.Errorf("multi delete SQL with orderBy condition is not supported yet")
+			return "", nil, fmt.Errorf("Multi delete SQL with orderBy condition is not support yet!")
 		}
 		if deleteParser.Where == nil || !hasWhereCondition {
 			hasWhereCondition = false

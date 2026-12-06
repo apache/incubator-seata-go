@@ -64,7 +64,7 @@ func (t *TCCResource) GetResourceGroupId() string {
 }
 
 func (t *TCCResource) GetResourceId() string {
-	return t.GetActionName()
+	return t.TwoPhaseAction.GetActionName()
 }
 
 func (t *TCCResource) GetBranchType() branch.BranchType {

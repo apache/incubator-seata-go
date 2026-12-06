@@ -41,7 +41,7 @@ import (
 )
 
 var (
-	errLockConflict = errors.New("lock conflict error")
+	lockConflictError = errors.New("lock conflict error")
 )
 
 type selectForUpdateExecutor struct {
@@ -114,7 +114,7 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 	for bf.Ongoing() {
 		log.Infof("calling doExecContext")
 		result, err = s.doExecContext(ctx, f)
-		if err == nil || errors.Is(err, errLockConflict) {
+		if err == nil || errors.Is(err, lockConflictError) {
 			break
 		}
 		bf.Wait()
@@ -215,7 +215,7 @@ func (s *selectForUpdateExecutor) doExecContext(ctx context.Context, f exec.Call
 		return result, nil
 	}
 	if err == nil {
-		err = errLockConflict
+		err = lockConflictError
 	}
 	// A query result must be closed before rolling back to the savepoint.
 	if result.GetResult() == nil {
@@ -228,7 +228,7 @@ func (s *selectForUpdateExecutor) doExecContext(ctx context.Context, f exec.Call
 func (s *selectForUpdateExecutor) buildSelectPKSQL(stmt *ast.SelectStmt, meta *types.TableMeta) (string, error) {
 	pks := meta.GetPrimaryKeyOnlyName()
 	if len(pks) == 0 {
-		return "", fmt.Errorf("%s needs to contain the primary key", meta.TableName)
+		return "", fmt.Errorf("%s needs to contain the primary key.", meta.TableName)
 	}
 
 	var fields []*ast.SelectField

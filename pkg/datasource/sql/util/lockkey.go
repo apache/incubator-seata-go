@@ -65,7 +65,7 @@ func BuildLockKey(records *types.RecordImage, meta types.TableMeta) string {
 				if pkVal == nil {
 					continue
 				}
-				fmt.Fprintf(&lockKeys, "%v", pkVal)
+				lockKeys.WriteString(fmt.Sprintf("%v", pkVal))
 			}
 		}
 	}
