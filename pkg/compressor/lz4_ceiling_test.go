@@ -21,24 +21,23 @@ package compressor
 
 import (
 	"bytes"
-	"crypto/rand"
 	"testing"
 )
 
 // A compressible block whose decoded size exceeds 64 MiB must still round
 // trip: undo_log.rollback_info is a longblob and carries no 64 MiB constraint
-// of its own (reported by XiaoFeiASK). One KiB of random bytes repeated ten
-// times forms a 10 KiB pattern; repeating that pattern to 67 MiB compresses
-// with self-overlapping matches and decodes past the 64 MiB mark that the
-// previous fixed ceiling rejected.
+// of its own (reported by XiaoFeiASK). A 10 KiB deterministic pattern repeated
+// until the payload passes 67 MiB compresses with self-overlapping matches and
+// decodes past the 64 MiB mark that the previous fixed ceiling rejected.
 func TestLz4DecompressLargeBlockRoundTrip(t *testing.T) {
 	unit := make([]byte, 1024)
-	if _, err := rand.Read(unit); err != nil {
-		t.Fatalf("rand: %v", err)
+	for i := range unit {
+		unit[i] = byte(i*31 + 7)
 	}
 	pattern := bytes.Repeat(unit, 10)
-	var data []byte
-	for len(data) <= 67108865 {
+	const target = 67108865
+	data := make([]byte, 0, target+len(pattern))
+	for len(data) <= target {
 		data = append(data, pattern...)
 	}
 	l := &Lz4{}

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -117,37 +118,49 @@ func TestLz4DecompressEmptyInput(t *testing.T) {
 	assert.Empty(t, decompressed)
 }
 
-func TestLz4DecompressOverflowLiteralLength(t *testing.T) {
-	// A 0xF literal token followed by a long run of 0xFF extension bytes can
-	// overflow the int accumulator on 32-bit platforms. The overflow guard in
-	// lz4DecodedSize must reject such a block with an error instead of panicking
-	// on a negative index or a negative make() length.
-	lz4 := Lz4{}
+func TestLz4DecodedSizeLiteralExtensionOverflow(t *testing.T) {
+	// 0xF0: extended literal length. A 0xFF run must be bounded by the cap
+	// before the int accumulator can wrap, on 32-bit as well as 64-bit.
+	data := append([]byte{0xF0}, bytes.Repeat([]byte{0xFF}, 64)...)
 
-	// 0xF0: literal nibble = 0xF (extended), match nibble = 0.
-	data := append([]byte{0xF0}, bytes.Repeat([]byte{0xFF}, 1<<24)...)
-
-	out, err := lz4.Decompress(data)
-	assert.Error(t, err, "overflowing literal length must be rejected")
-	assert.Nil(t, out)
+	_, err := lz4DecodedSizeWithCap(data, 256)
+	assert.ErrorIs(t, err, lz4.ErrInvalidSourceShortBuffer)
 }
 
-func TestLz4DecompressOverflowMatchLength(t *testing.T) {
-	// Same overflow scenario for the match-length extension bytes. The token
-	// carries a literal of 1 byte so the block reaches the match section.
-	lz4 := Lz4{}
-
-	// 0x1F: literal nibble = 1, match nibble = 0xF (extended).
-	// One literal byte, then a 2-byte offset (1), then the 0xFF run.
+func TestLz4DecodedSizeMatchExtensionOverflow(t *testing.T) {
+	// One literal byte, offset 1, then an extended match length (0x1F).
 	data := []byte{0x1F, 0x00, 0x01, 0x00}
-	data = append(data, bytes.Repeat([]byte{0xFF}, 1<<24)...)
+	data = append(data, bytes.Repeat([]byte{0xFF}, 64)...)
 
-	out, err := lz4.Decompress(data)
-	assert.Error(t, err, "overflowing match length must be rejected")
-	assert.Nil(t, out)
+	_, err := lz4DecodedSizeWithCap(data, 256)
+	assert.ErrorIs(t, err, lz4.ErrInvalidSourceShortBuffer)
 }
 
-// The trailing-literals bypass fixed earlier is unconstructible under the
-// dynamic ceiling: every trailing literal byte counts once towards the input
-// (growing the ceiling by 100x) and once towards the claimed size, so the
-// ceiling can no longer be outrun by that path.
+func TestLz4DecodedSizeLiteralCap(t *testing.T) {
+	// 0x10: one literal and no match, ending the block. A cap of 0 must reject
+	// it before any output buffer is allocated.
+	_, err := lz4DecodedSizeWithCap([]byte{0x10, 'a'}, 0)
+	assert.Error(t, err)
+}
+
+func TestLz4DecodedSizeMatchCap(t *testing.T) {
+	// 0x14: one literal followed by the four-byte minimum match at offset 1,
+	// so the decoded size is 9 bytes and exceeds a cap of 8.
+	_, err := lz4DecodedSizeWithCap([]byte{0x14, 'a', 0x01, 0x00}, 8)
+	assert.Error(t, err)
+}
+
+func TestLz4DecodedSizeRejectsOffsetPastOutput(t *testing.T) {
+	// A valid leading literal followed by an offset past the produced bytes must
+	// be rejected without allocating.
+	data := []byte{0x10, 'a', 0x02, 0x00}
+
+	var failed bool
+	allocs := testing.AllocsPerRun(10, func() {
+		if _, err := lz4DecodedSize(data); err == nil {
+			failed = true
+		}
+	})
+	assert.False(t, failed, "offset past the produced output must be rejected")
+	assert.Equal(t, 0.0, allocs, "rejecting the block must not allocate")
+}

@@ -85,16 +85,31 @@ func (l *Lz4) Decompress(in []byte) ([]byte, error) {
 // longblob with no such constraint, so AT rollback failed for large rows
 // (reported by XiaoFeiASK). Because lz4DecodedSize validates the whole token
 // stream (offsets, overflow, lengths) before anything is allocated, a claim
-// within the limit is always backed by real input bytes; blocks claiming
-// beyond it fail here without allocating, which bounds a hostile payload to
-// the same ~255x expansion the raw format allows.
+// within the limit is always backed by real input bytes.
+//
+// The value is saturated at MaxInt instead of wrapping: on 32-bit platforms
+// 255*len(in) overflows for inputs of roughly 8-16 MiB, which used to turn the
+// ceiling negative and reject valid blocks. On 64-bit platforms a structurally
+// valid block cannot reach the bound at all; this is a format-derived
+// allocation bound, not a configurable deployment-level memory cap.
 func lz4DecompressCeiling(in []byte) int {
+	maxInt := int(^uint(0) >> 1)
+	if len(in) > (maxInt-lz4DecompressSizeSlack)/lz4DecompressExpansionLimit {
+		return maxInt
+	}
 	return lz4DecompressExpansionLimit*len(in) + lz4DecompressSizeSlack
 }
 
 // lz4DecodedSize returns the number of bytes that an LZ4 block decodes to by
 // walking its token stream, which is what UncompressBlock does with the data.
 func lz4DecodedSize(in []byte) (int, error) {
+	return lz4DecodedSizeWithCap(in, lz4DecompressCeiling(in))
+}
+
+// lz4DecodedSizeWithCap is lz4DecodedSize with an explicit upper bound, so the
+// cap and overflow guards can be tested deterministically on every platform.
+// maxSize must be positive and no larger than MaxInt.
+func lz4DecodedSizeWithCap(in []byte, maxSize int) (int, error) {
 	var size int
 
 	for si := 0; si < len(in); {
@@ -107,16 +122,14 @@ func lz4DecodedSize(in []byte) (int, error) {
 				if si >= len(in) {
 					return 0, lz4.ErrInvalidSourceShortBuffer
 				}
-				b := in[si]
+				b := int(in[si])
 				si++
-				literals += int(b)
-				// Guard against int overflow on 32-bit platforms: a long run of
-				// 0xFF extension bytes can push literals past MaxInt, after which
-				// the negative value would bypass the length check below and walk
-				// si backwards. Mirror the upstream decoder's overflow guard.
-				if literals < 0 || literals > len(in) {
+				// Add with a subtraction guard so the accumulator cannot wrap
+				// before the cap check sees it.
+				if b > maxSize-literals {
 					return 0, lz4.ErrInvalidSourceShortBuffer
 				}
+				literals += b
 				if b != 0xFF {
 					break
 				}
@@ -126,6 +139,9 @@ func lz4DecodedSize(in []byte) (int, error) {
 			return 0, lz4.ErrInvalidSourceShortBuffer
 		}
 		si += literals
+		if literals > maxSize-size {
+			return 0, lz4SizeExceedsError(maxSize)
+		}
 		size += literals
 
 		if si == len(in) {
@@ -133,12 +149,6 @@ func lz4DecodedSize(in []byte) (int, error) {
 			// match, which is what the last sequence of a valid block looks like.
 			if token&0xF != 0 {
 				return 0, lz4.ErrInvalidSourceShortBuffer
-			}
-			// The trailing literal run counts towards the decoded size too, so
-			// the ceiling has to be enforced before this early return as well;
-			// otherwise the real allocation bound is the ceiling plus len(in).
-			if size > lz4DecompressCeiling(in) {
-				return 0, fmt.Errorf("lz4: decoded size exceeds %d bytes", lz4DecompressCeiling(in))
 			}
 			return size, nil
 		}
@@ -161,27 +171,32 @@ func lz4DecodedSize(in []byte) (int, error) {
 				if si >= len(in) {
 					return 0, lz4.ErrInvalidSourceShortBuffer
 				}
-				b := in[si]
+				b := int(in[si])
 				si++
-				match += int(b)
-				// Same 32-bit overflow guard as the literals accumulation above.
-				if match < 0 || match > lz4DecompressCeiling(in) {
+				// Same subtraction guard as the literals accumulation above.
+				if b > maxSize-match {
 					return 0, lz4.ErrInvalidSourceShortBuffer
 				}
+				match += b
 				if b != 0xFF {
 					break
 				}
 			}
 		}
 		// The four bytes at the match offset are the minimum match length.
-		size += match + 4
-		if size > lz4DecompressCeiling(in) {
-			return 0, fmt.Errorf("lz4: decoded size exceeds %d bytes", lz4DecompressCeiling(in))
+		if size > maxSize-4 || match > maxSize-4-size {
+			return 0, lz4SizeExceedsError(maxSize)
 		}
+		size += match + 4
 	}
 
-	// Only empty input decodes to nothing without a token.
+	// Empty input, and a block whose final sequence is a match that consumes
+	// the rest of the input, both end here with the size accumulated so far.
 	return size, nil
+}
+
+func lz4SizeExceedsError(maxSize int) error {
+	return fmt.Errorf("lz4: decoded size exceeds %d bytes", maxSize)
 }
 
 func (l *Lz4) GetCompressorType() CompressorType {
