@@ -21,7 +21,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
-	"sort"
 	"strings"
 	"testing"
 
@@ -33,6 +32,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/bytes"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource/postgres"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
@@ -611,43 +611,78 @@ func TestK(t *testing.T) {
 }
 
 func TestAssignParamMarkerOrders(t *testing.T) {
+	rawSQL := "update t set name = ?, age = ? where id = ? and status in (?, ?)"
 	p := aparser.New()
-	stmtNodes, _, err := p.Parse("update t set name = ?, age = ? where id = ? and status in (?, ?)", "", "")
+	stmtNodes, _, err := p.Parse(rawSQL, "", "")
 	assert.NoError(t, err)
 
 	assignParamMarkerOrders(stmtNodes)
 
-	assertParamMarkerOrders(t, stmtNodes, []int{0, 1, 2, 3, 4})
+	assertParamMarkerOrders(t, rawSQL, stmtNodes, []int{0, 1, 2, 3, 4})
 }
 
 func TestDoParserAssignsParamMarkerOrders(t *testing.T) {
-	parseCtx, err := DoParser("update t set name = ? where id = ?; delete from t where status = ? and age between ? and ?")
+	rawSQL := "update t set name = ? where id = ?; delete from t where status = ? and age between ? and ?"
+	parseCtx, err := DoParser(rawSQL)
 	assert.NoError(t, err)
 	assert.Len(t, parseCtx.MultiStmt, 2)
 
-	assertParamMarkerOrders(t, []ast.StmtNode{
+	assertParamMarkerOrders(t, rawSQL, []ast.StmtNode{
 		parseCtx.MultiStmt[0].UpdateStmt,
 		parseCtx.MultiStmt[1].DeleteStmt,
 	}, []int{0, 1, 2, 3, 4})
 }
 
-func assertParamMarkerOrders(t *testing.T, stmtNodes []ast.StmtNode, expected []int) {
+func assertParamMarkerOrders(t *testing.T, rawSQL string, stmtNodes []ast.StmtNode, expected []int) {
 	t.Helper()
 
-	visitor := &paramMarkerOrderVisitor{}
-	for _, node := range stmtNodes {
-		node.Accept(visitor)
+	expectedOffsets := make([]int, 0, len(expected))
+	for idx := strings.IndexByte(rawSQL, '?'); idx >= 0; {
+		expectedOffsets = append(expectedOffsets, idx)
+		next := strings.IndexByte(rawSQL[idx+1:], '?')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
 	}
-	sort.Slice(visitor.markers, func(i, j int) bool {
-		return visitor.markers[i].offset < visitor.markers[j].offset
-	})
+	require.Len(t, expectedOffsets, len(expected))
 
-	orders := make([]int, 0, len(visitor.markers))
-	for _, item := range visitor.markers {
-		order, _ := GetParamMarkerOrder(item.marker)
-		orders = append(orders, order)
+	var collected []ast.ParamMarkerExpr
+	collector := &testParamMarkerCollector{
+		onMarker: func(m ast.ParamMarkerExpr) {
+			collected = append(collected, m)
+		},
+	}
+	for _, node := range stmtNodes {
+		node.Accept(collector)
+	}
+	require.Len(t, collected, len(expected))
+
+	byOrder := make([]ast.ParamMarkerExpr, len(expected))
+	seen := make([]bool, len(expected))
+	for _, m := range collected {
+		order, ok := GetParamMarkerOrder(m)
+		require.True(t, ok, "GetParamMarkerOrder must return ok == true")
+		require.GreaterOrEqual(t, order, 0)
+		require.Less(t, order, len(expected))
+		require.False(t, seen[order], "duplicate marker order %d", order)
+		seen[order] = true
+		byOrder[order] = m
+	}
+
+	orders := make([]int, len(expected))
+	offsets := make([]int, len(expected))
+	for i, m := range byOrder {
+		order, ok := GetParamMarkerOrder(m)
+		require.True(t, ok)
+		orders[i] = order
+		offsets[i] = getParamMarkerOffset(m)
+		if i > 0 {
+			assert.Greater(t, offsets[i], offsets[i-1], "marker offsets must be strictly increasing by order")
+		}
 	}
 	assert.Equal(t, expected, orders)
+	assert.Equal(t, expectedOffsets, offsets)
 }
 
 func TestAssignParamMarkerOrdersComplex(t *testing.T) {
@@ -724,7 +759,7 @@ func TestAssignParamMarkerOrdersComplex(t *testing.T) {
 			stmtNodes, _, err := p.Parse(tt.sql, "", "")
 			assert.NoError(t, err)
 			assignParamMarkerOrders(stmtNodes)
-			assertParamMarkerOrders(t, stmtNodes, tt.expected)
+			assertParamMarkerOrders(t, tt.sql, stmtNodes, tt.expected)
 		})
 	}
 }
@@ -765,7 +800,7 @@ func TestAssignParamMarkerOrders_EquivalenceMatrix(t *testing.T) {
 			stmtNodes, _, err := p.Parse(tt.sql, "", "")
 			assert.NoError(t, err)
 			assignParamMarkerOrders(stmtNodes)
-			assertParamMarkerOrders(t, stmtNodes, tt.expected)
+			assertParamMarkerOrders(t, tt.sql, stmtNodes, tt.expected)
 		})
 	}
 }
@@ -829,4 +864,56 @@ func (c *testParamMarkerCollector) Enter(n ast.Node) (ast.Node, bool) {
 
 func (c *testParamMarkerCollector) Leave(n ast.Node) (ast.Node, bool) {
 	return n, true
+}
+
+func TestAssignParamMarkerOrders_LimitOffsetBeforeCount(t *testing.T) {
+	rawSQL := "SELECT * FROM t WHERE a = ? LIMIT ?, ?"
+	ctx, err := DoParser(rawSQL)
+	require.NoError(t, err)
+	require.NotNil(t, ctx.SelectStmt)
+	require.NotNil(t, ctx.SelectStmt.Limit)
+
+	assertParamMarkerOrders(t, rawSQL, []ast.StmtNode{ctx.SelectStmt}, []int{0, 1, 2})
+
+	offsetOrder, offsetOK := GetParamMarkerOrder(ctx.SelectStmt.Limit.Offset)
+	countOrder, countOK := GetParamMarkerOrder(ctx.SelectStmt.Limit.Count)
+	require.True(t, offsetOK)
+	require.True(t, countOK)
+	assert.Equal(t, 1, offsetOrder)
+	assert.Equal(t, 2, countOrder)
+	assert.Less(t, offsetOrder, countOrder)
+}
+
+type orderlessMarkerForTest struct {
+	ast.ValueExpr
+}
+
+func (m *orderlessMarkerForTest) SetOrder(int) {}
+
+func (m *orderlessMarkerForTest) Accept(v ast.Visitor) (ast.Node, bool) {
+	newNode, skipChildren := v.Enter(m)
+	if skipChildren {
+		return newNode, true
+	}
+	return v.Leave(newNode)
+}
+
+func TestTraversalArgs_NilArgsIndexAndMissingOrder(t *testing.T) {
+	ctx, err := DoParser("SELECT * FROM t WHERE id = ?")
+	require.NoError(t, err)
+
+	assert.NotPanics(t, func() {
+		err = TraversalArgs(ctx.SelectStmt, nil)
+	})
+	assert.ErrorContains(t, err, "argsIndex must not be nil")
+
+	err = TraversalArgs(nil, nil)
+	assert.ErrorContains(t, err, "argsIndex must not be nil")
+
+	var indexes []int32
+	require.NoError(t, TraversalArgs(nil, &indexes))
+	assert.Empty(t, indexes)
+
+	err = TraversalArgs(&orderlessMarkerForTest{ValueExpr: ast.NewValueExpr(1, "", "")}, &indexes)
+	assert.ErrorContains(t, err, "param marker order missing")
 }

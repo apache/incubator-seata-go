@@ -18,6 +18,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -217,6 +218,9 @@ func (v *traversalArgsVisitor) Leave(node ast.Node) (ast.Node, bool) {
 }
 
 func TraversalArgs(node ast.Node, argsIndex *[]int32) error {
+	if argsIndex == nil {
+		return errors.New("traversal args: argsIndex must not be nil")
+	}
 	if node == nil {
 		return nil
 	}

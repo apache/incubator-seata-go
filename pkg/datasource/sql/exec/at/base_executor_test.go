@@ -28,6 +28,8 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/golang/mock/gomock"
+	aparser "github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -629,6 +631,87 @@ func TestBaseExecutorBuildSelectArgs(t *testing.T) {
 	selectArgsComplex, err := exec.buildSelectArgs(ctxComplex.SelectStmt, namedArgsComplex)
 	assert.NoError(t, err)
 	assert.Equal(t, rawArgsComplex, util.NamedValueToValue(selectArgsComplex))
+
+	// Test GROUP BY parameter extraction
+	sqlGroup := "SELECT status, COUNT(*) FROM t_user WHERE age > ? GROUP BY IF(dept = ?, status, 0) ORDER BY id + ? LIMIT ?, ?"
+	ctxGroup, err := parser.DoParser(sqlGroup)
+	require.NoError(t, err)
+	rawArgsGroup := []driver.Value{20, "eng", 1, 5, 15}
+	selectArgsGroup, err := exec.buildSelectArgs(ctxGroup.SelectStmt, util.ValueToNamedValue(rawArgsGroup))
+	require.NoError(t, err)
+	assert.Equal(t, rawArgsGroup, util.NamedValueToValue(selectArgsGroup))
+}
+
+type orderlessParamMarkerForTest struct {
+	ast.ValueExpr
+}
+
+func (m *orderlessParamMarkerForTest) SetOrder(int) {}
+
+func (m *orderlessParamMarkerForTest) Accept(v ast.Visitor) (ast.Node, bool) {
+	newNode, skipChildren := v.Enter(m)
+	if skipChildren {
+		return newNode, true
+	}
+	return v.Leave(newNode)
+}
+
+func TestBaseExecutorBuildSelectArgs_UpdateSubsetAndErrors(t *testing.T) {
+	exec := &baseExecutor{}
+
+	t.Run("UPDATE subset extraction skips SET arguments", func(t *testing.T) {
+		ctx, err := parser.DoParser("UPDATE t_user SET name = ?, age = ? WHERE id = ? AND status IN (?, ?) ORDER BY score + ? LIMIT ?")
+		require.NoError(t, err)
+		require.NotNil(t, ctx.UpdateStmt)
+
+		selStmt := &ast.SelectStmt{
+			From:    ctx.UpdateStmt.TableRefs,
+			Where:   ctx.UpdateStmt.Where,
+			OrderBy: ctx.UpdateStmt.Order,
+			Limit:   ctx.UpdateStmt.Limit,
+		}
+		allArgs := util.ValueToNamedValue([]driver.Value{"new_name", 30, int64(1001), 1, 2, 10, 5})
+		got, err := exec.buildSelectArgs(selStmt, allArgs)
+		require.NoError(t, err)
+		assert.Equal(t, []driver.Value{int64(1001), 1, 2, 10, 5}, util.NamedValueToValue(got))
+	})
+
+	t.Run("out of range parameter index fails closed", func(t *testing.T) {
+		ctx, err := parser.DoParser("SELECT * FROM t_user WHERE id = ? AND age = ?")
+		require.NoError(t, err)
+		_, err = exec.buildSelectArgs(ctx.SelectStmt, util.ValueToNamedValue([]driver.Value{1}))
+		assert.ErrorContains(t, err, "out of range")
+	})
+
+	t.Run("uninitialized duplicate marker order fails closed", func(t *testing.T) {
+		stmt, err := aparser.New().ParseOneStmt("SELECT * FROM t_user WHERE id = ? AND age = ?", "", "")
+		require.NoError(t, err)
+		selStmt, ok := stmt.(*ast.SelectStmt)
+		require.True(t, ok)
+		_, err = exec.buildSelectArgs(selStmt, util.ValueToNamedValue([]driver.Value{1, 2}))
+		assert.ErrorContains(t, err, "duplicate parameter index 0")
+	})
+
+	t.Run("missing marker order propagates error from each clause", func(t *testing.T) {
+		bad := &orderlessParamMarkerForTest{ValueExpr: ast.NewValueExpr(1, "", "")}
+		cases := []struct {
+			name string
+			stmt *ast.SelectStmt
+		}{
+			{name: "from", stmt: &ast.SelectStmt{From: &ast.TableRefsClause{TableRefs: &ast.Join{Left: &ast.TableSource{Source: &ast.TableName{}}, On: &ast.OnCondition{Expr: bad}}}}},
+			{name: "where", stmt: &ast.SelectStmt{Where: bad}},
+			{name: "group by", stmt: &ast.SelectStmt{GroupBy: &ast.GroupByClause{Items: []*ast.ByItem{{Expr: bad}}}}},
+			{name: "order by", stmt: &ast.SelectStmt{OrderBy: &ast.OrderByClause{Items: []*ast.ByItem{{Expr: bad}}}}},
+			{name: "limit offset", stmt: &ast.SelectStmt{Limit: &ast.Limit{Offset: bad}}},
+			{name: "limit count", stmt: &ast.SelectStmt{Limit: &ast.Limit{Count: bad}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := exec.buildSelectArgs(tc.stmt, util.ValueToNamedValue([]driver.Value{1}))
+				assert.ErrorContains(t, err, "param marker order missing")
+			})
+		}
+	})
 }
 
 func TestBaseExecutorWriteDatabaseBoundary(t *testing.T) {

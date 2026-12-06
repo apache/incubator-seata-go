@@ -320,7 +320,10 @@ func (b *baseExecutor) buildSelectArgs(stmt *ast.SelectStmt, args []driver.Named
 	}
 	// sort selectArgs index array
 	gxsort.Int32(selectArgsIndexs)
-	for _, index := range selectArgsIndexs {
+	for i, index := range selectArgsIndexs {
+		if i > 0 && index == selectArgsIndexs[i-1] {
+			return nil, fmt.Errorf("duplicate parameter index %d, param marker orders may be uninitialized", index)
+		}
 		if index < 0 || int(index) >= len(args) {
 			return nil, fmt.Errorf("parameter index %d out of range (args count %d)", index, len(args))
 		}
