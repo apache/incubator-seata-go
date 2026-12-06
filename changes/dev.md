@@ -34,6 +34,7 @@
 
 ### bugfix：
 
+  - honor `BackoffRate` in Saga retry definitions while accepting the legacy `BackoffInterval` field
   - prevent a panic when a Saga local service receives a null integer argument
   - upgrade pgx, gRPC, protobuf, WebSocket, logrus, and x/crypto dependencies to address security advisories while preserving Go 1.20 support
   - [[#1198](https://github.com/apache/incubator-seata-go/issues/1198)] isolate each registry service client lifetime; separately retain the public GetInstance singleton and recreate it after Close for direct callers
