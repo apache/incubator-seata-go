@@ -159,6 +159,42 @@ func newTestChannelWithReceiveLoop(t *testing.T, addr string, startReceiveLoop b
 	return ch
 }
 
+func registerResponseProcessor(t *testing.T, protoName string, msgType message.MessageType) {
+	t.Helper()
+	handler := GetGrpcClientHandlerInstance()
+	previousType, hadType := handler.typeMap[protoName]
+	previousProcessor, hadProcessor := handler.processorMap[msgType]
+	handler.typeMap[protoName] = msgType
+	handler.processorMap[msgType] = &testResponseProcessor{
+		remoting: GetGrpcRemotingClient().grpcRemoting,
+	}
+	t.Cleanup(func() {
+		if hadType {
+			handler.typeMap[protoName] = previousType
+		} else {
+			delete(handler.typeMap, protoName)
+		}
+		if hadProcessor {
+			handler.processorMap[msgType] = previousProcessor
+		} else {
+			delete(handler.processorMap, msgType)
+		}
+	})
+}
+
+func useChannelManagerForTest(t *testing.T, channels ...*Channel) {
+	t.Helper()
+	previous := channelManager
+	manager := &ChannelManager{}
+	channelManager = manager
+	for _, channel := range channels {
+		require.True(t, manager.registerChannel(channel))
+	}
+	t.Cleanup(func() {
+		channelManager = previous
+	})
+}
+
 // TestE2E_HeartbeatSentToServer verifies that a heartbeat message travels over
 // the real gRPC stream and is received by the mock server.
 func TestE2E_HeartbeatSentToServer(t *testing.T) {
@@ -194,11 +230,7 @@ func TestE2E_SyncRequestResponseFuture(t *testing.T) {
 	defer stop()
 
 	// Register typeMap so StartReceiveLoop can route the response to the processor.
-	handler := GetGrpcClientHandlerInstance()
-	handler.typeMap["GlobalBeginResponseProto"] = message.MessageTypeGlobalBeginResult
-	handler.processorMap[message.MessageTypeGlobalBeginResult] = &testResponseProcessor{
-		remoting: GetGrpcRemotingClient().grpcRemoting,
-	}
+	registerResponseProcessor(t, "GlobalBeginResponseProto", message.MessageTypeGlobalBeginResult)
 
 	ch := newTestChannel(t, addr)
 
@@ -230,11 +262,7 @@ func TestE2E_SyncRequestResponseFuture(t *testing.T) {
 }
 
 func TestE2E_SyncRequestUsesExplicitChannel(t *testing.T) {
-	handler := GetGrpcClientHandlerInstance()
-	handler.typeMap["RegisterRMResponseProto"] = message.MessageTypeRegRmResult
-	handler.processorMap[message.MessageTypeRegRmResult] = &testResponseProcessor{
-		remoting: GetGrpcRemotingClient().grpcRemoting,
-	}
+	registerResponseProcessor(t, "RegisterRMResponseProto", message.MessageTypeRegRmResult)
 
 	explicitAddr, explicitReceived, stopExplicit := startMockServer(t)
 	defer stopExplicit()
@@ -242,7 +270,8 @@ func TestE2E_SyncRequestUsesExplicitChannel(t *testing.T) {
 	defer stopSelected()
 
 	explicit := newTestChannel(t, explicitAddr)
-	newTestChannel(t, selectedAddr)
+	selected := newTestChannel(t, selectedAddr)
+	useChannelManagerForTest(t, selected)
 
 	req := &pb.RegisterRMRequestProto{
 		AbstractIdentifyRequest: &pb.AbstractIdentifyRequestProto{

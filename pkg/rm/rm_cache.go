@@ -66,10 +66,15 @@ func (d *ResourceManagerCache) GetResourceManager(branchType branch.BranchType) 
 // RegisterCachedResources re-registers all resources with their resource managers.
 // It is used after a remoting session is recreated because TC loses the old
 // resource-to-session association when the connection closes.
+//
+// When the active RMRemoting supports connection-aware registration, resources
+// are registered through conn. Otherwise it falls back to each resource
+// manager's default RegisterResource path.
 func (d *ResourceManagerCache) RegisterCachedResources(conn connection.Connection) error {
 	var registrationErrs []error
 
 	rmRemoting, connectionAware := GetRMRemotingInstance().(ConnectionAwareRMRemoting)
+	connectionAware = connectionAware && !isNilInterface(rmRemoting)
 
 	d.resourceManagerMap.Range(func(_, value interface{}) bool {
 		resourceManager, ok := value.(ResourceManager)

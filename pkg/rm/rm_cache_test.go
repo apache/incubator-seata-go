@@ -164,6 +164,29 @@ func TestResourceManagerCache_RegisterCachedResourcesContinuesAfterError(t *test
 	cache.resourceManagerMap.Store(branch.BranchTypeTCC, resourceManager)
 
 	assert.ErrorIs(t, cache.RegisterCachedResources(conn), registrationErr)
+	assert.Equal(t, conn, remoting.registered[resource1])
+	assert.Equal(t, conn, remoting.registered[resource2])
+}
+
+func TestResourceManagerCache_RegisterCachedResourcesFallsBackForTypedNilConnectionAwareRMRemoting(t *testing.T) {
+	ctl := gomock.NewController(t)
+	resourceManager := NewMockResourceManager(ctl)
+	resource1 := NewMockResource(ctl)
+	resource2 := NewMockResource(ctl)
+	resources := &sync.Map{}
+	resources.Store("resource-1", resource1)
+	resources.Store("resource-2", resource2)
+
+	resourceManager.EXPECT().GetCachedResources().Return(resources)
+	resourceManager.EXPECT().RegisterResource(resource1).Return(nil)
+	resourceManager.EXPECT().RegisterResource(resource2).Return(nil)
+	var remoting *fakeConnectionAwareRMRemoting
+	useRMRemotingForTest(t, remoting)
+
+	cache := &ResourceManagerCache{}
+	cache.resourceManagerMap.Store(branch.BranchTypeTCC, resourceManager)
+
+	assert.NoError(t, cache.RegisterCachedResources(testConnection{}))
 }
 
 func TestResourceManagerCache_RegisterCachedResourcesInvalidEntries(t *testing.T) {

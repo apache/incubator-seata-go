@@ -120,12 +120,15 @@ func (r *GrpcRMRemoting) RegisterResource(resource rm.Resource) error {
 
 // RegisterResourceOnConnection registers a resource through the reconnected gRPC channel.
 func (r *GrpcRMRemoting) RegisterResourceOnConnection(resource rm.Resource, conn connection.Connection) error {
-	if conn == nil || conn.IsClosed() {
-		return fmt.Errorf("gRPC channel for resource registration is closed")
+	if conn == nil {
+		return fmt.Errorf("unexpected gRPC connection type %T", conn)
 	}
 	channel, ok := conn.(*grpc.Channel)
-	if !ok || channel == nil {
+	if !ok {
 		return fmt.Errorf("unexpected gRPC connection type %T", conn)
+	}
+	if channel == nil || channel.IsClosed() {
+		return fmt.Errorf("gRPC channel for resource registration is closed")
 	}
 	return r.registerResource(resource, channel)
 }

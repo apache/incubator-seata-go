@@ -29,6 +29,7 @@ import (
 	remotinggrpc "seata.apache.org/seata-go/v2/pkg/remoting/grpc"
 	"seata.apache.org/seata-go/v2/pkg/remoting/grpc/pb"
 	"seata.apache.org/seata-go/v2/pkg/rm"
+	"seata.apache.org/seata-go/v2/pkg/util/reflectx"
 )
 
 type registerTestResource struct{ id string }
@@ -129,9 +130,21 @@ func TestGrpcRMRemotingRegisterResourceOnConnectionRejectsWrongConnection(t *tes
 	assert.ErrorContains(t, err, "unexpected gRPC connection type")
 }
 
-func TestGrpcRMRemotingRegisterResourceOnConnectionRejectsClosedChannel(t *testing.T) {
+func TestGrpcRMRemotingRegisterResourceOnConnectionRejectsTypedNilChannel(t *testing.T) {
+	var target *remotinggrpc.Channel
 	err := (&GrpcRMRemoting{}).RegisterResourceOnConnection(
-		registerTestResource{id: "rm-resource"}, closedGRPCChannel{})
+		registerTestResource{id: "rm-resource"}, target)
+	assert.ErrorContains(t, err, "channel for resource registration is closed")
+}
+
+func TestGrpcRMRemotingRegisterResourceOnConnectionRejectsClosedChannel(t *testing.T) {
+	target := &remotinggrpc.Channel{}
+	closeCh := make(chan struct{})
+	close(closeCh)
+	reflectx.SetUnexportedField(reflect.ValueOf(target).Elem().FieldByName("closeCh"), closeCh)
+
+	err := (&GrpcRMRemoting{}).RegisterResourceOnConnection(
+		registerTestResource{id: "rm-resource"}, target)
 	assert.ErrorContains(t, err, "channel for resource registration is closed")
 }
 
@@ -139,8 +152,3 @@ type wrongConnection struct{}
 
 func (wrongConnection) RemoteAddr() string { return "127.0.0.1:8091" }
 func (wrongConnection) IsClosed() bool     { return false }
-
-type closedGRPCChannel struct{}
-
-func (closedGRPCChannel) RemoteAddr() string { return "127.0.0.1:8091" }
-func (closedGRPCChannel) IsClosed() bool     { return true }

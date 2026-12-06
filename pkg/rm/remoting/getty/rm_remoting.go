@@ -19,6 +19,7 @@ package getty
 
 import (
 	"fmt"
+	"reflect"
 
 	dubbogetty "github.com/apache/dubbo-getty"
 	"seata.apache.org/seata-go/v2/pkg/protocol/connection"
@@ -109,14 +110,31 @@ func (r *GettyRMRemoting) RegisterResource(resource rm.Resource) error {
 
 // RegisterResourceOnConnection registers a resource through the reconnected Getty session.
 func (r *GettyRMRemoting) RegisterResourceOnConnection(resource rm.Resource, conn connection.Connection) error {
-	if conn == nil || conn.IsClosed() {
-		return fmt.Errorf("Getty session for resource registration is closed")
-	}
-	session, ok := conn.(dubbogetty.Session)
-	if !ok || session == nil {
+	if conn == nil {
 		return fmt.Errorf("unexpected Getty connection type %T", conn)
 	}
+	session, ok := conn.(dubbogetty.Session)
+	if !ok {
+		return fmt.Errorf("unexpected Getty connection type %T", conn)
+	}
+	if isNilSession(session) || session.IsClosed() {
+		return fmt.Errorf("Getty session for resource registration is closed")
+	}
 	return r.registerResource(resource, session)
+}
+
+func isNilSession(session dubbogetty.Session) bool {
+	if session == nil {
+		return true
+	}
+
+	value := reflect.ValueOf(session)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
 }
 
 func (r *GettyRMRemoting) registerResource(resource rm.Resource, session dubbogetty.Session) error {

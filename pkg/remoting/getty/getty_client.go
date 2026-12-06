@@ -104,6 +104,8 @@ func (client *GettyRemotingClient) SendSyncRequest(msg interface{}) (interface{}
 }
 
 // SendSyncRequestOnSession sends a sync request through a specific Getty session.
+//
+//go:noinline
 func (client *GettyRemotingClient) SendSyncRequestOnSession(msg interface{}, session getty.Session) (interface{}, error) {
 	if session == nil {
 		return nil, fmt.Errorf("session is closed")

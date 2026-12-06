@@ -106,6 +106,19 @@ func TestGettyRMRemotingRegisterResourceOnConnectionRejectsClosedSession(t *test
 	assert.ErrorContains(t, err, "session for resource registration is closed")
 }
 
+func TestGettyRMRemotingRegisterResourceOnConnectionRejectsWrongConnection(t *testing.T) {
+	err := (&GettyRMRemoting{}).RegisterResourceOnConnection(
+		registerRMTestResource{id: "rm-resource"}, wrongConnection{})
+	assert.ErrorContains(t, err, "unexpected Getty connection type")
+}
+
+func TestGettyRMRemotingRegisterResourceOnConnectionRejectsTypedNilSession(t *testing.T) {
+	var session *remotingmock.MockTestSession
+	err := (&GettyRMRemoting{}).RegisterResourceOnConnection(
+		registerRMTestResource{id: "rm-resource"}, session)
+	assert.ErrorContains(t, err, "session for resource registration is closed")
+}
+
 type wrongConnection struct{}
 
 func (wrongConnection) RemoteAddr() string { return "127.0.0.1:8091" }

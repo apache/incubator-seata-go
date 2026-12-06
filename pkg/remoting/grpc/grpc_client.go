@@ -112,6 +112,8 @@ func (client *GrpcRemotingClient) SendSyncRequest(msg interface{}) (interface{},
 }
 
 // SendSyncRequestOnChannel sends a sync request through a specific gRPC channel.
+//
+//go:noinline
 func (client *GrpcRemotingClient) SendSyncRequestOnChannel(msg interface{}, channel *Channel) (interface{}, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("stream is closed")
