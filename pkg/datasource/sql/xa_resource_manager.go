@@ -82,11 +82,8 @@ type XAResourceManager struct {
 
 func (xaManager *XAResourceManager) xaTwoPhaseTimeoutChecker() {
 	ticker := time.NewTicker(time.Second)
-	for {
-		select {
-		case <-ticker.C:
-			xaManager.closeTimeoutXAConnections(time.Now())
-		}
+	for range ticker.C {
+		xaManager.closeTimeoutXAConnections(time.Now())
 	}
 }
 
@@ -150,21 +147,21 @@ func (xaManager *XAResourceManager) finishBranch(ctx context.Context, xaID XAXid
 	resource, ok := xaManager.resourceCache.Load(branchResource.ResourceId)
 	if !ok {
 		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
+		log.Errorf("%s", err.Error())
 		return nil, err
 	}
 
 	dbResource, ok := resource.(*DBResource)
 	if !ok {
 		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
+		log.Errorf("%s", err.Error())
 		return nil, err
 	}
 
 	connectionProxyXA, err := dbResource.ConnectionForXA(ctx, xaID)
 	if err != nil {
 		err := fmt.Errorf("get connection for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
+		log.Errorf("%s", err.Error())
 		return nil, err
 	}
 

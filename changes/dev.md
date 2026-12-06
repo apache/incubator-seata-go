@@ -62,10 +62,15 @@
   - [[#1161](https://github.com/apache/incubator-seata-go/pull/1161)] fix context isolation in nested transaction to restore outer launcher commit
   - [[#1251](https://github.com/apache/incubator-seata-go/issues/1251)] regenerate the DBType stringer so DBTypeMARIADB has a name and correct its test expectation
 
+### breaking change:
+
+  - [[#1104](https://github.com/apache/incubator-seata-go/issues/1104)] Bump minimum Go version from 1.20 to 1.25 (required by upstream `github.com/pingcap/tidb/pkg/parser`). All downstream users must upgrade to Go 1.25+.
+
 ### optimize：
 
   - preallocate Getty write buffers using the encoded frame size to reduce allocations
   - [[#125](https://github.com/apache/incubator-seata-go/pull/125)] optimize named for the resource manager api and tcc resource
+  - [[#1104](https://github.com/apache/incubator-seata-go/issues/1104)] Replace `github.com/arana-db/parser` with upstream `github.com/pingcap/tidb/pkg/parser` to avoid depending on a possibly-stale fork
 
 ### test:
 

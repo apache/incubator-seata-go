@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/arana-db/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
@@ -269,7 +269,7 @@ func (u *MySQLInsertUndoLogBuilder) parsePkValuesFromStatement(insertStmt *ast.I
 		return nil, nil
 	}
 	pkIndexMap := u.getPkIndex(insertStmt, meta)
-	if pkIndexMap == nil || len(pkIndexMap) == 0 {
+	if len(pkIndexMap) == 0 {
 		return nil, fmt.Errorf("pkIndex is not found")
 	}
 	var pkIndexArray []int
@@ -284,13 +284,13 @@ func (u *MySQLInsertUndoLogBuilder) parsePkValuesFromStatement(insertStmt *ast.I
 
 	pkValuesMap := make(map[string][]interface{})
 
-	if nameValues != nil && len(nameValues) > 0 {
+	if len(nameValues) > 0 {
 		//use prepared statements
 		insertRows, err := getInsertRows(insertStmt, pkIndexArray)
 		if err != nil {
 			return nil, err
 		}
-		if insertRows == nil || len(insertRows) == 0 {
+		if len(insertRows) == 0 {
 			return nil, err
 		}
 		totalPlaceholderNum := -1
