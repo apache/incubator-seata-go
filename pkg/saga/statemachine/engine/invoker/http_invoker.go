@@ -111,7 +111,8 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 	retryCountMap := make(map[state.Retry]int)
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
+				serviceTaskStateImpl.ServiceName(), err)
 		}
 		res, err, shouldRetry := func() (res []reflect.Value, resErr error, shouldRetry bool) {
 			defer func() {
@@ -173,7 +174,8 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 		if !shouldRetry {
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					err = ctxErr
+					return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
+						serviceTaskStateImpl.ServiceName(), ctxErr)
 				}
 				return nil, fmt.Errorf("invoke Service[%s] failed, not satisfy retry config, the last err is %w",
 					serviceTaskStateImpl.ServiceName(), err)

@@ -114,7 +114,10 @@ func TestHTTPInvokerInvokeFailedInRetry(t *testing.T) {
 	_, err := invoker.Invoke(ctx, []any{"hello"}, newHTTPServiceTaskStateWithRetry())
 
 	// verify
-	assert.Error(t, err)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "not satisfy retry config")
+		assert.NotContains(t, err.Error(), "interrupted by context")
+	}
 }
 
 func TestHTTPInvokerAsyncInvoke(t *testing.T) {
@@ -156,10 +159,12 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 		cancelBefore   bool
 		deadline       bool
 		transportError bool
+		transportPanic bool
 	}{
-		{name: "already cancelled", cancelBefore: true},
+		{name: "already canceled", cancelBefore: true},
 		{name: "cancel after HTTP failure"},
 		{name: "cancel after transport failure", transportError: true},
+		{name: "cancel after transport panic", transportPanic: true},
 		{name: "deadline during retry", deadline: true},
 	}
 	for _, tt := range tests {
@@ -184,6 +189,9 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 				}
 				if tt.transportError {
 					return nil, errors.New("fail")
+				}
+				if tt.transportPanic {
+					panic("fail")
 				}
 				return &http.Response{
 					StatusCode: http.StatusInternalServerError,
@@ -214,6 +222,9 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 			case err := <-done:
 				if !errors.Is(err, ctx.Err()) {
 					t.Fatalf("Invoke error = %v, want %v", err, ctx.Err())
+				}
+				if !strings.Contains(err.Error(), "invoke Service[test] interrupted by context:") {
+					t.Errorf("Invoke error does not identify context interruption: %v", err)
 				}
 			case <-time.After(time.Second):
 				cancel()
