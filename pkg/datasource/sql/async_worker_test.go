@@ -19,8 +19,10 @@ package sql
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"flag"
 	"fmt"
 	"strings"
 	"sync"
@@ -46,6 +48,10 @@ func addCleanupTestResource(t *testing.T, manager *ATSourceManager, resourceID s
 	return mock
 }
 
+type cleanupArgumentFunc func(driver.Value) bool
+
+func (f cleanupArgumentFunc) Match(value driver.Value) bool { return f(value) }
+
 func TestAsyncWorker_Lifecycle(t *testing.T) {
 	cfg := AsyncWorkerConfig{
 		BufferLimit:            10,
@@ -57,34 +63,26 @@ func TestAsyncWorker_Lifecycle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Pass nil as sourceManager since we don't process tasks in this test
-	_ = NewAsyncWorker(ctx, prometheus.NewRegistry(), cfg, nil)
-
-	// Allow it to run for a bit
-	time.Sleep(100 * time.Millisecond)
-
-	// Cancel context to stop worker
+	worker := NewAsyncWorker(ctx, prometheus.NewRegistry(), cfg, nil)
 	cancel()
-
-	// Give it some time to exit (though we can't verify it easily without exposing internal state)
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-worker.done:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop")
+	}
 }
 
 func TestAsyncWorker_ReceiveQueueLength(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	ctx, cancel := context.WithCancel(context.Background())
-	worker := NewAsyncWorker(ctx, registry, AsyncWorkerConfig{
+	worker := newAsyncWorker(context.Background(), registry, AsyncWorkerConfig{
 		BufferLimit:            2,
 		BufferCleanInterval:    time.Hour,
 		ReceiveChanSize:        1,
 		CommitWorkerCount:      1,
 		CommitWorkerBufferSize: 1,
 	}, nil)
-	cancel()
-	// Wait for run to stop so the test can control when the queue drains.
-	require.Eventually(t, func() bool {
-		return errors.Is(worker.commitWorker.Do(context.Background(), nil), context.Canceled)
-	}, time.Second, 5*time.Millisecond)
+	defer worker.commitWorker.Close()
+	defer worker.shutdown()
 
 	const metricName = "async_worker_receive_channel_length"
 	checkQueueLength := func(want int) {
@@ -98,7 +96,133 @@ func TestAsyncWorker_ReceiveQueueLength(t *testing.T) {
 	require.NoError(t, err)
 	checkQueueLength(1)
 	<-worker.commitQueue
+	<-worker.queueSlots
 	checkQueueLength(0)
+}
+
+func TestAsyncWorker_AdmissionMetricsOmitCredentials(t *testing.T) {
+	const user = "example_metric_user"
+	const password = "YOUR_PASSWORD_HERE"
+	registry := prometheus.NewRegistry()
+	worker := newAsyncWorker(context.Background(), registry, AsyncWorkerConfig{
+		BufferLimit:     2,
+		ReceiveChanSize: 3,
+	}, nil)
+	defer worker.commitWorker.Close()
+	defer worker.shutdown()
+
+	mysqlID := parseResourceID(user+":"+password+"@tcp(example.invalid:3306)/orders", types.DBTypeMySQL)
+	postgresID := parseResourceID("postgres://"+user+":"+password+"@example.invalid:5432/orders", types.DBTypePostgreSQL)
+	rawOptions := "host=example.invalid user=" + user + " password=" + password
+	for id, resourceID := range []string{mysqlID, postgresID, rawOptions} {
+		_, err := worker.BranchCommit(context.Background(), rm.BranchResource{Xid: "xid", BranchId: int64(id + 1), ResourceId: resourceID})
+		require.NoError(t, err)
+	}
+
+	metrics, err := registry.Gather()
+	require.NoError(t, err)
+	for _, metric := range metrics {
+		for _, sample := range metric.Metric {
+			for _, label := range sample.Label {
+				require.NotContains(t, label.GetValue(), user)
+				require.NotContains(t, label.GetValue(), password)
+			}
+		}
+	}
+	const maxPending = "async_worker_max_pending_branches_per_resource"
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(
+		"# HELP "+maxPending+" the largest pending branch count across data sources\n"+
+			"# TYPE "+maxPending+" gauge\n"+maxPending+" 1\n"), maxPending))
+	require.Equal(t, float64(3), testutil.ToFloat64(worker.pendingBranchesGauge))
+}
+
+func TestAsyncWorker_TakeBatchReleasesDrainedQueue(t *testing.T) {
+	worker := &AsyncWorker{batchLimit: 2}
+	queue := make([]phaseTwoContext, 3, 1000)
+	queue[0].Xid = "first"
+	queue[2].Xid = "tail"
+	batch, tail := worker.takeBatch(queue)
+	require.Equal(t, "first", batch[0].Xid)
+	require.Zero(t, queue[0])
+	require.Len(t, tail, 1)
+	batch, tail = worker.takeBatch(tail)
+	require.Equal(t, "tail", batch[0].Xid)
+	require.Nil(t, tail)
+}
+
+func TestAsyncWorker_DefaultAdmissionLimits(t *testing.T) {
+	var cfg AsyncWorkerConfig
+	cfg.RegisterFlagsWithPrefix("test", flag.NewFlagSet("test", flag.ContinueOnError))
+	worker := newAsyncWorker(context.Background(), prometheus.NewRegistry(), cfg, nil)
+	defer worker.commitWorker.Close()
+	defer worker.shutdown()
+
+	require.Equal(t, 100, worker.batchLimit)
+	require.Equal(t, 10_000, worker.perResourceLimit)
+	require.Equal(t, 40_000, worker.pendingLimit)
+}
+
+func TestAsyncWorker_RetryLeavesRoomForFreshCleanup(t *testing.T) {
+	manager := &ATSourceManager{}
+	retryStarted := make(chan string, 2)
+	releaseRetries := make(chan struct{})
+	defer close(releaseRetries)
+	for _, resourceID := range []string{"slow-a", "slow-b"} {
+		resourceID := resourceID
+		mock := addCleanupTestResource(t, manager, resourceID, sqlmock.QueryMatcherRegexp)
+		mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WithArgs("xid", int64(1)).
+			WillReturnError(errors.New("cleanup unavailable"))
+		waitForRelease := cleanupArgumentFunc(func(value driver.Value) bool {
+			retryStarted <- resourceID
+			<-releaseRetries
+			return value == "xid"
+		})
+		mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WithArgs(waitForRelease, int64(1)).
+			WillReturnError(errors.New("cleanup unavailable"))
+	}
+	healthy := addCleanupTestResource(t, manager, "healthy", sqlmock.QueryMatcherRegexp)
+	healthy.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WithArgs("xid", int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	worker := NewAsyncWorker(ctx, prometheus.NewRegistry(), AsyncWorkerConfig{
+		BufferLimit:            2,
+		BufferCleanInterval:    50 * time.Millisecond,
+		ReceiveChanSize:        2,
+		CommitWorkerCount:      2,
+		CommitWorkerBufferSize: 20,
+	}, manager)
+	commit := func(resourceID string) {
+		t.Helper()
+		_, err := worker.BranchCommit(ctx, rm.BranchResource{Xid: "xid", BranchId: 1, ResourceId: resourceID})
+		require.NoError(t, err)
+	}
+	commit("slow-a")
+	commit("slow-b")
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(worker.rePutBackToQueue) == 2
+	}, time.Second, time.Millisecond)
+	select {
+	case <-retryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("neither retry started")
+	}
+	commit("healthy")
+	require.Eventually(t, func() bool {
+		return healthy.ExpectationsWereMet() == nil
+	}, time.Second, time.Millisecond, "fresh cleanup must run while retry is blocked")
+	require.Empty(t, retryStarted)
+}
+
+func TestAsyncWorker_RetryDelayGrowsPerResource(t *testing.T) {
+	first, second := &resourceCleanup{}, &resourceCleanup{}
+	failed := []phaseTwoContext{{Xid: "xid", BranchID: 1}}
+	first.deferRetry(failed, time.Second)
+	second.deferRetry(failed, time.Second)
+	first.deferRetry(failed, time.Second)
+	require.Equal(t, 2*time.Second, first.retryDelay)
+	require.Equal(t, time.Second, second.retryDelay)
 }
 
 func TestAsyncWorker_RetryDoesNotBlockNextTask(t *testing.T) {
@@ -123,11 +247,12 @@ func TestAsyncWorker_RetryDoesNotBlockNextTask(t *testing.T) {
 			exec.WillReturnResult(sqlmock.NewResult(0, 2))
 		}
 	}
-	for branchID := int64(1); branchID <= 4; branchID += 2 {
-		healthy.ExpectPrepare("DELETE FROM undo_log").ExpectExec().
-			WithArgs("xid-ok", branchID, "xid-ok", branchID+1).
-			WillReturnResult(sqlmock.NewResult(0, 2))
-	}
+	healthy.ExpectPrepare("DELETE FROM undo_log").ExpectExec().
+		WithArgs("xid-ok", int64(1), "xid-ok", int64(2)).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+	healthy.ExpectPrepare("DELETE FROM undo_log").ExpectExec().
+		WithArgs("xid-ok", int64(3)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -159,8 +284,8 @@ func TestAsyncWorker_RetryDoesNotBlockNextTask(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first cleanup never started")
 	}
-	// Fill the Fanout buffer and leave a further batch waiting for a slot.
-	queue("healthy", "xid-ok", 4)
+	// A batch and a partial batch must wait while the only worker is busy.
+	queue("healthy", "xid-ok", 3)
 	close(releaseFirst)
 
 	require.Eventually(t, func() bool {
@@ -186,19 +311,17 @@ func TestAsyncWorker_UnavailableResourceDoesNotBlockHealthyResource(t *testing.T
 	}, manager)
 	manager.worker = worker
 	unavailable := rm.BranchResource{Xid: "xid-unavailable", ResourceId: "unavailable"}
-	// Three batches of two plus the entry queue's one slot.
-	const unavailableBranches = 7
-	require.Equal(t, unavailableBranches, worker.perResourceLimit)
-	for id := int64(1); id <= unavailableBranches; id++ {
-		unavailable.BranchId = id
+	unavailableBranches := worker.perResourceLimit
+	for id := 1; id <= unavailableBranches; id++ {
+		unavailable.BranchId = int64(id)
 		status, err := manager.BranchCommit(ctx, unavailable)
 		require.NoError(t, err)
 		require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
 	}
 	require.Eventually(t, func() bool {
-		return testutil.ToFloat64(worker.rePutBackToQueue) >= unavailableBranches
+		return testutil.ToFloat64(worker.rePutBackToQueue) >= float64(unavailableBranches)
 	}, time.Second, 5*time.Millisecond)
-	require.Equal(t, float64(worker.perResourceLimit), testutil.ToFloat64(worker.pendingByResourceGauge.WithLabelValues("unavailable")))
+	require.Equal(t, float64(worker.perResourceLimit), worker.maxPendingByResource())
 	require.Equal(t, float64(unavailableBranches), testutil.ToFloat64(worker.pendingBranchesGauge))
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(worker.retryBacklog) > 0
@@ -213,6 +336,12 @@ func TestAsyncWorker_UnavailableResourceDoesNotBlockHealthyResource(t *testing.T
 	require.Equal(t, float64(0), testutil.ToFloat64(worker.doBranchCommitFailureTotal),
 		"capacity rejections must not be counted as cleanup failures")
 
+	for id := 1; id <= unavailableBranches; id++ {
+		_, err := manager.BranchCommit(ctx, rm.BranchResource{
+			Xid: "xid-second", BranchId: int64(id), ResourceId: "second-unavailable",
+		})
+		require.NoError(t, err)
+	}
 	status, err = manager.BranchCommit(ctx, rm.BranchResource{Xid: "xid-healthy", BranchId: 1, ResourceId: "healthy"})
 	require.NoError(t, err)
 	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
@@ -222,16 +351,13 @@ func TestAsyncWorker_UnavailableResourceDoesNotBlockHealthyResource(t *testing.T
 	require.Eventually(t, func() bool {
 		worker.pendingMu.Lock()
 		defer worker.pendingMu.Unlock()
-		return worker.pendingBranches == unavailableBranches &&
-			len(worker.pendingByResource) == 1 && worker.pendingByResource["unavailable"] == unavailableBranches
+		return worker.pendingBranches == 2*unavailableBranches &&
+			len(worker.pendingByResource) == 2 && worker.pendingByResource["unavailable"] == unavailableBranches
 	}, time.Second, 5*time.Millisecond, "successful cleanup must release its slot and preserve failed branches")
-	require.Equal(t, float64(unavailableBranches), testutil.ToFloat64(worker.pendingBranchesGauge))
-	require.Equal(t, 1, testutil.CollectAndCount(worker.pendingByResourceGauge),
-		"a fully cleaned resource must drop its gauge series")
-
-	other := rm.BranchResource{Xid: "xid-other", ResourceId: "also-unavailable"}
-	for id := 1; id <= worker.pendingLimit-worker.perResourceLimit; id++ {
-		other.BranchId = int64(id)
+	require.Equal(t, float64(2*unavailableBranches), testutil.ToFloat64(worker.pendingBranchesGauge))
+	// Fill the remaining capacity with distinct data sources and exercise the global rejection.
+	for id := 1; id <= worker.pendingLimit-2*unavailableBranches; id++ {
+		other := rm.BranchResource{Xid: "xid-other", BranchId: int64(id), ResourceId: fmt.Sprintf("unavailable-%d", id)}
 		status, err := manager.BranchCommit(ctx, other)
 		require.NoError(t, err)
 		require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
@@ -245,17 +371,11 @@ func TestAsyncWorker_UnavailableResourceDoesNotBlockHealthyResource(t *testing.T
 
 func TestAsyncWorker_CanceledEnqueueReleasesCapacity(t *testing.T) {
 	// Keep the ingress queue full so only cancellation can complete the second commit.
-	worker := &AsyncWorker{
-		commitQueue:            make(chan phaseTwoContext, 1),
-		pendingByResource:      make(map[string]int),
-		pendingLimit:           2,
-		perResourceLimit:       1,
-		branchCommitTotal:      prometheus.NewCounter(prometheus.CounterOpts{Name: "commits"}),
-		pendingBranchesGauge:   prometheus.NewGauge(prometheus.GaugeOpts{Name: "pending"}),
-		pendingByResourceGauge: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "pending_by_resource"}, []string{"resource"}),
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	worker := newAsyncWorker(ctx, prometheus.NewRegistry(), AsyncWorkerConfig{}, nil)
+	defer worker.commitWorker.Close()
+	defer worker.shutdown()
 	queued := rm.BranchResource{Xid: "queued-xid", BranchId: 1, ResourceId: "queued"}
 	_, err := worker.BranchCommit(ctx, queued)
 	require.NoError(t, err)
@@ -267,9 +387,10 @@ func TestAsyncWorker_CanceledEnqueueReleasesCapacity(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitFailedRetryable), status)
 	require.Equal(t, float64(1), testutil.ToFloat64(worker.pendingBranchesGauge))
-	require.Equal(t, 1, testutil.CollectAndCount(worker.pendingByResourceGauge))
+	require.Equal(t, map[string]int{"queued": 1}, worker.pendingByResource)
 	require.Len(t, worker.commitQueue, 1)
 	require.Equal(t, phaseTwoContext{Xid: queued.Xid, BranchID: queued.BranchId, ResourceID: queued.ResourceId}, <-worker.commitQueue)
+	<-worker.queueSlots
 
 	status, err = worker.BranchCommit(ctx, request)
 	require.NoError(t, err, "cancellation must return the reserved slot for a later attempt")
@@ -295,6 +416,57 @@ func TestAsyncWorker_ReportsSchedulingFailure(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(worker.doBranchCommitFailureTotal) == 1
 	}, time.Second, 5*time.Millisecond, "one branch must reach scheduling and report the closed executor")
+}
+
+func TestAsyncWorker_ShutdownRejectsBlockedAndFutureCommits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	worker := newAsyncWorker(ctx, prometheus.NewRegistry(), AsyncWorkerConfig{
+		CommitWorkerCount:      -1,
+		CommitWorkerBufferSize: -1,
+		ReceiveChanSize:        -1,
+		BufferCleanInterval:    -time.Second,
+	}, &ATSourceManager{})
+	require.Equal(t, 1, worker.conf.CommitWorkerCount)
+	require.Zero(t, worker.conf.CommitWorkerBufferSize)
+	require.Equal(t, time.Second, worker.conf.BufferCleanInterval)
+
+	_, err := worker.BranchCommit(context.Background(), rm.BranchResource{Xid: "queued", BranchId: 1, ResourceId: "queued"})
+	require.NoError(t, err)
+	type commitResult struct {
+		status branch.BranchStatus
+		err    error
+	}
+	result := make(chan commitResult, 1)
+	go func() {
+		status, err := worker.BranchCommit(context.Background(), rm.BranchResource{Xid: "blocked", BranchId: 2, ResourceId: "blocked"})
+		result <- commitResult{status: status, err: err}
+	}()
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(worker.pendingBranchesGauge) == 2
+	}, time.Second, time.Millisecond)
+
+	cancel()
+	go worker.run()
+	select {
+	case got := <-result:
+		require.ErrorIs(t, got.err, context.Canceled)
+		require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitFailedRetryable), got.status)
+	case <-time.After(time.Second):
+		t.Fatal("admission still blocked after shutdown")
+	}
+	select {
+	case <-worker.done:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop")
+	}
+
+	status, err := worker.BranchCommit(context.Background(), rm.BranchResource{Xid: "later", BranchId: 3, ResourceId: "later"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitFailedRetryable), status)
+	require.Zero(t, testutil.ToFloat64(worker.pendingBranchesGauge))
+	require.Zero(t, testutil.ToFloat64(worker.doBranchCommitFailureTotal))
+	require.Empty(t, worker.commitQueue)
 }
 
 func TestAsyncWorker_SlowResourceDoesNotBlockOtherResourceCommit(t *testing.T) {
@@ -327,13 +499,13 @@ func TestAsyncWorker_SlowResourceDoesNotBlockOtherResourceCommit(t *testing.T) {
 		CommitWorkerBufferSize: 1,
 	}, manager)
 
-	// Fill the slow resource's whole share: one running job, one buffered job, a full batch and the entry queue.
+	// Fill the slow resource's admission share while its first cleanup is running.
 	slowBranches := int64(worker.perResourceLimit)
 	for branchID := int64(1); branchID <= slowBranches; branchID++ {
 		status, err := worker.BranchCommit(ctx, rm.BranchResource{Xid: "xid-slow", BranchId: branchID, ResourceId: "slow"})
 		require.NoError(t, err)
 		require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
-		if branchID == 1 {
+		if branchID == int64(worker.batchLimit) {
 			select {
 			case <-slowStarted:
 			case <-ctx.Done():
@@ -393,7 +565,7 @@ func TestAsyncWorker_BatchUndoLogCleanup(t *testing.T) {
 			ResourceID: resourceID,
 		}
 	}
-	const fullBatchSize = 100
+	const fullBatchSize = undoLogDeleteBatchSize
 	const tailSize = 50
 	primaryBranches := make([]phaseTwoContext, 0, 2*fullBatchSize+tailSize)
 	for branchID := int64(1); branchID <= 2*fullBatchSize+tailSize; branchID++ {
@@ -415,12 +587,73 @@ func TestAsyncWorker_BatchUndoLogCleanup(t *testing.T) {
 	expectDelete(secondary, secondaryBranches).WillReturnResult(sqlmock.NewResult(0, 1))
 
 	worker := &AsyncWorker{resourceMgr: manager}
-	result := worker.cleanUndoLogs(context.Background(), append(secondaryBranches, primaryBranches...))
+	failed := worker.cleanResourceUndoLogs(context.Background(), "primary", primaryBranches)
+	require.Empty(t, worker.cleanResourceUndoLogs(context.Background(), "secondary", secondaryBranches))
 
 	require.NoError(t, primary.ExpectationsWereMet())
 	require.NoError(t, secondary.ExpectationsWereMet())
-	require.Equal(t, wantRetries, result.failed)
-	require.Equal(t, map[string]int{"primary": fullBatchSize + tailSize, "secondary": 1}, result.cleanedByResource)
+	require.Equal(t, wantRetries, failed)
+}
+
+func TestAsyncWorker_CleanupStopsAfterConnectionFailure(t *testing.T) {
+	for _, connErr := range []error{driver.ErrBadConn, sql.ErrConnDone} {
+		t.Run(connErr.Error(), func(t *testing.T) {
+			manager := &ATSourceManager{}
+			mock := addCleanupTestResource(t, manager, "resource", sqlmock.QueryMatcherRegexp)
+			mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WillReturnError(fmt.Errorf("connection lost: %w", connErr))
+			// A successful second statement would incorrectly drop the remaining branch.
+			mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
+			worker := &AsyncWorker{resourceMgr: manager}
+			branches := make([]phaseTwoContext, undoLogDeleteBatchSize+1)
+			for i := range branches {
+				branches[i] = phaseTwoContext{Xid: "xid", BranchID: int64(i + 1), ResourceID: "resource"}
+			}
+
+			require.Equal(t, branches, worker.cleanResourceUndoLogs(context.Background(), "resource", branches))
+			require.ErrorContains(t, mock.ExpectationsWereMet(), "ExpectedPrepare")
+		})
+	}
+}
+
+func TestAsyncWorker_ShutdownCancelsDatabaseCleanup(t *testing.T) {
+	manager := &ATSourceManager{}
+	mock := addCleanupTestResource(t, manager, "resource", sqlmock.QueryMatcherRegexp)
+	started := make(chan struct{})
+	signalStart := cleanupArgumentFunc(func(value driver.Value) bool {
+		close(started)
+		return value == "xid"
+	})
+	mock.ExpectPrepare("DELETE FROM undo_log").ExpectExec().WithArgs(signalStart, int64(1)).
+		WillDelayFor(time.Hour).WillReturnResult(sqlmock.NewResult(0, 1))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	worker := NewAsyncWorker(ctx, prometheus.NewRegistry(), AsyncWorkerConfig{}, manager)
+	_, err := worker.BranchCommit(ctx, rm.BranchResource{Xid: "xid", BranchId: 1, ResourceId: "resource"})
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("database cleanup never started")
+	}
+
+	cancel()
+	select {
+	case <-worker.done:
+	case <-time.After(time.Second):
+		t.Fatal("in-progress delete did not stop on cancellation")
+	}
+	require.Zero(t, testutil.ToFloat64(worker.doBranchCommitFailureTotal))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAsyncWorker_RetriesInvalidCachedResources(t *testing.T) {
+	manager := &ATSourceManager{}
+	worker := &AsyncWorker{resourceMgr: manager}
+	branches := []phaseTwoContext{{Xid: "xid", BranchID: 1, ResourceID: "resource"}}
+	for _, value := range []any{"wrong resource type", (*DBResource)(nil), &DBResource{}} {
+		manager.resourceCache.Store("resource", value)
+		require.Equal(t, branches, worker.cleanResourceUndoLogs(context.Background(), "resource", branches))
+	}
 }
 
 func TestAsyncWorker_RetriesResourceSetupFailures(t *testing.T) {
@@ -445,9 +678,7 @@ func TestAsyncWorker_RetriesResourceSetupFailures(t *testing.T) {
 			worker := &AsyncWorker{resourceMgr: manager}
 			branches := []phaseTwoContext{{Xid: "xid", BranchID: 1, ResourceID: "resource"}}
 
-			result := worker.cleanUndoLogs(context.Background(), branches)
-			require.Equal(t, branches, result.failed)
-			require.Empty(t, result.cleanedByResource)
+			require.Equal(t, branches, worker.cleanResourceUndoLogs(context.Background(), "resource", branches))
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

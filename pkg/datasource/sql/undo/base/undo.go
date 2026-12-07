@@ -239,13 +239,17 @@ func (m *BaseUndoLogManager) DeleteUndoLog(ctx context.Context, xid string, bran
 
 // BatchDeleteUndoLog deletes exactly the supplied (xid, branchID) pairs.
 func (m *BaseUndoLogManager) BatchDeleteUndoLog(xid []string, branchID []int64, conn *sql.Conn) error {
+	return m.BatchDeleteUndoLogContext(context.Background(), xid, branchID, conn)
+}
+
+// BatchDeleteUndoLogContext deletes the supplied pairs using the caller's context.
+func (m *BaseUndoLogManager) BatchDeleteUndoLogContext(ctx context.Context, xid []string, branchID []int64, conn *sql.Conn) error {
 	batchDeleteSql, err := m.getBatchDeleteUndoLogSql(xid, branchID)
 	if err != nil {
 		log.Errorf("get undo sql log fail, err: %v", err)
 		return err
 	}
 
-	ctx := context.Background()
 	stmt, err := conn.PrepareContext(ctx, batchDeleteSql)
 	if err != nil {
 		log.Errorf("prepare sql fail, err: %v", err)

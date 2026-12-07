@@ -90,7 +90,7 @@ func TestBatchDeleteUndoLog_PreservesCrossPairsAndIsIdempotent(t *testing.T) {
 			want := []undoKey{{"pending", 3}, {"xid-a", 2}, {"xid-b", 1}}
 			manager := NewBaseUndoLogManager(tt.dbType)
 			for attempt := 1; attempt <= 2; attempt++ {
-				require.NoError(t, manager.BatchDeleteUndoLog([]string{"xid-a", "xid-b"}, []int64{1, 2}, conn))
+				require.NoError(t, manager.BatchDeleteUndoLogContext(ctx, []string{"xid-a", "xid-b"}, []int64{1, 2}, conn))
 				require.Equal(t, want, readRemaining(), "cleanup attempt %d", attempt)
 			}
 		})
