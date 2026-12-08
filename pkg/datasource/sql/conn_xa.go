@@ -23,6 +23,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +63,12 @@ type XAConn struct {
 	poolDiscarded        bool
 	physicalClosed       bool
 	phaseTwoOnly         bool
+	phaseOneStarting     bool
+	prepareAttempted     bool
+	probeUntrusted       bool
+	releaseRecoverySlot  func()
+	pendingStmtCloses    []driver.Stmt
+	needsSessionCleanup  bool
 	// phaseTwoDone is non-nil while a phase-two XA COMMIT/ROLLBACK is running
 	// on the physical connection and is closed when that operation finishes.
 	phaseTwoDone chan struct{}
@@ -83,6 +91,9 @@ func (xaBranchTx) Rollback() error {
 }
 
 func (c *XAConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if err := c.checkBusinessUse(false); err != nil {
+		return nil, err
+	}
 	if c.createOnceTxContext(ctx) {
 		defer func() {
 			c.txCtx = types.NewTxCtx()
@@ -102,6 +113,9 @@ func (c *XAConn) PrepareContext(ctx context.Context, query string) (driver.Stmt,
 
 // QueryContext exec xa sql
 func (c *XAConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.checkBusinessUse(false); err != nil {
+		return nil, err
+	}
 	if c.createOnceTxContext(ctx) {
 		defer func() {
 			c.txCtx = types.NewTxCtx()
@@ -122,6 +136,9 @@ func (c *XAConn) QueryContext(ctx context.Context, query string, args []driver.N
 }
 
 func (c *XAConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.checkBusinessUse(false); err != nil {
+		return nil, err
+	}
 	if c.createOnceTxContext(ctx) {
 		defer func() {
 			c.txCtx = types.NewTxCtx()
@@ -145,11 +162,25 @@ func (c *XAConn) ExecContext(ctx context.Context, query string, args []driver.Na
 
 // BeginTx like common transaction. but it just exec XA START
 func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.Conn.xaConn = c
+	if err := c.checkBusinessUse(true); err != nil {
+		return nil, err
+	}
 	if !tm.IsGlobalTx(ctx) {
+		if c.txCtx != nil && c.txCtx.TransactionMode == types.XAMode {
+			c.txCtx = types.NewTxCtx()
+		}
 		tx, err := c.Conn.BeginTx(ctx, opts)
 		return tx, err
 	}
 
+	previousAutoCommit := c.autoCommit
+	previousTxCtx := c.txCtx
+	c.keeperMu.Lock()
+	c.phaseOneStarting = true
+	c.prepareAttempted = false
+	c.keeperMu.Unlock()
+	defer func() { c.keeperMu.Lock(); c.phaseOneStarting = false; c.keeperMu.Unlock() }()
 	c.autoCommit = false
 
 	c.txCtx = types.NewTxCtx()
@@ -159,19 +190,31 @@ func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 	c.txCtx.XID = tm.GetXID(ctx)
 	c.txCtx.TransactionMode = types.XAMode
 
-	// Keep a sentinel target in Tx so any accidental fallback to the generic
-	// driver.Tx path fails fast instead of silently masking XA lifecycle bugs.
-	branchTx := xaBranchTx{}
-	c.tx = branchTx
+	var tx driver.Tx
+	var err error
+	if c.dbType == types.DBTypeOracle {
+		tx, err = c.Conn.beginTx(ctx, opts)
+		if err != nil {
+			c.restoreXABeginState(previousAutoCommit, previousTxCtx)
+			return nil, err
+		}
+		c.tx = tx
+	} else {
+		// Keep a sentinel target in Tx so any accidental fallback to the generic
+		// driver.Tx path fails fast instead of silently masking XA lifecycle bugs.
+		branchTx := xaBranchTx{}
+		c.tx = branchTx
 
-	tx, err := newTx(
-		withDriverConn(c.Conn),
-		withTxCtx(c.txCtx),
-		withOriginTx(branchTx),
-		withXAConn(c),
-	)
-	if err != nil {
-		return nil, err
+		tx, err = newTx(
+			withDriverConn(c.Conn),
+			withTxCtx(c.txCtx),
+			withOriginTx(branchTx),
+			withXAConn(c),
+		)
+		if err != nil {
+			c.restoreXABeginState(previousAutoCommit, previousTxCtx)
+			return nil, err
+		}
 	}
 
 	c.keeperMu.Lock()
@@ -186,27 +229,35 @@ func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 
 	baseTx, ok := tx.(*Tx)
 	if !ok {
-		return nil, fmt.Errorf("start xa %s transaction failure for the tx is a wrong type", c.txCtx.XID)
+		err := fmt.Errorf("start xa %s transaction failure for the tx is a wrong type", c.txCtx.XID)
+		return nil, c.cleanXABeginFailure(tx, err, previousAutoCommit, previousTxCtx)
 	}
 
 	baseTx.xaConn = c
 
 	c.branchRegisterTime = time.Now()
+	c.res.beginRegistration(c.txCtx.XID)
 	if err := baseTx.register(c.txCtx); err != nil {
-		c.cleanXABranchContext()
-		return nil, fmt.Errorf("failed to register xa branch %s, err:%w", c.txCtx.XID, err)
+		c.res.finishRegistration(c.txCtx.XID, nil)
+		err = fmt.Errorf("failed to register xa branch %s, err:%w", c.txCtx.XID, err)
+		return nil, c.cleanXABeginFailure(tx, err, previousAutoCommit, previousTxCtx)
 	}
 
 	c.keeperMu.Lock()
 	c.xaBranchXid = XaIdBuild(c.txCtx.XID, c.txCtx.BranchID)
 	c.keeperMu.Unlock()
+	c.res.finishRegistration(c.txCtx.XID, c.xaBranchXid)
 	c.configureConnectionHold(ctx)
-	c.keepIfNecessary()
 
 	if err = c.start(ctx); err != nil {
-		c.releaseIfNecessary()
-		c.cleanXABranchContext()
-		return nil, fmt.Errorf("failed to start xa branch xid:%s err:%w", c.txCtx.XID, err)
+		xid := c.xaBranchXid
+		beginErr := c.cleanXABeginFailure(tx, fmt.Errorf("failed to start xa branch xid:%s err:%w", c.txCtx.XID, err), previousAutoCommit, previousTxCtx)
+		if c.xaDBType() != types.DBTypeOracle || !c.Conn.IsValid() {
+			c.invalidate()
+			beginErr = errors.Join(beginErr, c.CloseForce())
+		}
+		c.res.publishBranch(xid, false, branch.BranchStatusPhasetwoRollbacked)
+		return nil, beginErr
 	}
 	c.keeperMu.Lock()
 	c.xaActive = true
@@ -433,29 +484,20 @@ func (t xaDeferredCommitTx) Rollback() error {
 	return t.tx.Rollback()
 }
 
-// ResetSession is called by database/sql before reusing a pooled connection.
-// XAConn.xaActive lives on the XA wrapper, so the embedded *Conn.ResetSession
-// cannot clear it; without this override a connection whose previous autoCommit
-// branch already completed phase-1 would keep xaActive=true and the next
-// statement's BeginTx would fail the "xa branch is active" guard. Clearing it
-// here (in addition to XAConn.Commit) is a defensive backstop for any path that
-// leaves a stale flag. xaBranchXid is intentionally left untouched so a held
-// branch remains available for phase-2.
 func (c *XAConn) ResetSession(ctx context.Context) error {
 	c.keeperMu.Lock()
-	c.xaActive = false
-	c.rollBacked = false
-	// ResetSession may restore session variables on the physical connection;
-	// require the next XA branch to probe the effective value again.
-	c.detachOnPrepareKnown = false
-	if c.physicalClosed || c.isConnKept {
+	if c.physicalClosed || c.isConnKept || c.preparedForPhaseTwo || c.phaseTwoDone != nil || c.xaActive || c.phaseOneStarting {
 		c.poolDiscarded = true
 		c.keeperMu.Unlock()
 		return driver.ErrBadConn
 	}
+	c.rollBacked = false
+	if !isNativeMySQLConn(c.targetConn) {
+		c.detachOnPrepareKnown = false
+	}
 	c.keeperMu.Unlock()
 
-	return c.Conn.ResetSession(ctx)
+	return c.Conn.resetSession(ctx)
 }
 
 func (c *XAConn) isKept() bool {
@@ -468,6 +510,16 @@ func (c *XAConn) configureConnectionHold(ctx context.Context) {
 	c.keeperMu.Lock()
 	c.keepInKeeper = c.res.keepInKeeper
 	c.shouldBeHeld = c.res.IsShouldBeHeld()
+	if c.res.detachUnsupported.Load() {
+		c.shouldBeHeld = true
+		c.keeperMu.Unlock()
+		return
+	}
+	if c.probeUntrusted || (c.xaDBType() == types.DBTypeMySQL && !xa.UsesDefaultMySQLFactory()) {
+		c.shouldBeHeld = true
+		c.keeperMu.Unlock()
+		return
+	}
 	probeXADetachOnPrepare := c.res.probeXADetachOnPrepare
 	detachOnPrepareKnown := c.detachOnPrepareKnown
 	detachOnPrepare := c.detachOnPrepare
@@ -484,9 +536,10 @@ func (c *XAConn) configureConnectionHold(ctx context.Context) {
 
 	probedDetachOnPrepare, err := selectMySQLXADetachOnPrepare(ctx, c.Conn.targetConn)
 	c.keeperMu.Lock()
-	c.detachOnPrepareKnown = true
+	c.detachOnPrepareKnown = err == nil
 	c.detachOnPrepare = probedDetachOnPrepare
 	if err != nil {
+		c.res.cacheUnsupportedDetach(err)
 		// The safe fallback is to retain the actual owner connection.
 		c.shouldBeHeld = true
 		c.keeperMu.Unlock()
@@ -508,7 +561,7 @@ func (c *XAConn) keepIfNecessary() {
 	// database type is unknown. Unknown/custom XA resources must use the
 	// conservative ShouldBeHeld fallback even though DBResource.checkDbVersion
 	// cannot set keepInKeeper for them.
-	if c.keepInKeeper || c.ShouldBeHeld() {
+	if c.ShouldBeHeld() {
 		if err := c.res.Hold(c.xaBranchXid.String(), c); err == nil {
 			c.isConnKept = true
 		}
@@ -543,7 +596,7 @@ func (c *XAConn) start(ctx context.Context) error {
 	}
 
 	if err := c.termination(c.xaBranchXid.String()); err != nil {
-		c.xaResource.End(ctx, c.xaBranchXid.String(), xa.TMFail)
+		c.xaResource.End(ctx, c.xaBranchXid.String(), c.rollbackEndFlag())
 		c.XaRollback(ctx, c.xaBranchXid)
 		return err
 	}
@@ -598,55 +651,98 @@ func (c *XAConn) cleanXABranchContextLocked() {
 	}
 }
 
-func (c *XAConn) Rollback(ctx context.Context) error {
-	if c.autoCommit {
-		return nil
-	}
+func (c *XAConn) restoreXABeginState(autoCommit bool, txCtx *types.TransactionContext) {
+	c.autoCommit = autoCommit
+	c.txCtx = txCtx
+	c.tx = nil
+}
 
+func (c *XAConn) cleanXABeginFailure(tx driver.Tx, cause error, autoCommit bool, txCtx *types.TransactionContext) error {
+	defer c.restoreXABeginState(autoCommit, txCtx)
+
+	c.releaseIfNecessary()
+	c.cleanXABranchContext()
+
+	baseTx, ok := tx.(*Tx)
+	if !ok || baseTx.target == nil {
+		return cause
+	}
+	if _, sentinel := baseTx.target.(xaBranchTx); sentinel {
+		return cause
+	}
+	if err := tx.Rollback(); err != nil {
+		return errors.Join(cause, fmt.Errorf("failed to rollback target transaction after XA begin failure: %w", err))
+	}
+	return cause
+}
+
+func (c *XAConn) Rollback(ctx context.Context) error {
 	if !c.xaActive || c.xaBranchXid == nil {
 		return fmt.Errorf("should NOT rollback on an inactive session")
 	}
-
-	// Capture the branch ID before cleanup can clear the branch XID.
-	branchID := c.xaBranchXid.GetBranchId()
-
-	var rollbackErr error
+	if c.autoCommit {
+		return nil
+	}
+	xid := c.xaBranchXid
+	var endErr error
 	if !c.rollBacked {
-		// First end the XA branch with TMFail
-		if err := c.xaResource.End(ctx, c.xaBranchXid.String(), xa.TMFail); err != nil {
-			// Handle XAER_RMFAIL exception - check if it's already ended
-			if c.xaErrorClassifier.IsAlreadyEnded(err) {
-				log.Infof("XA branch already ended, continuing with rollback for xid: %s", c.txCtx.XID)
-				// Already ended, continue with rollback
-			} else {
-				rollbackErr = err
-			}
+		endErr = c.xaResource.End(ctx, xid.String(), c.rollbackEndFlag())
+		if endErr != nil && c.xaErrorClassifier != nil && c.xaErrorClassifier.IsAlreadyEnded(endErr) {
+			endErr = nil
 		}
-
-		// Then perform XA rollback
-		if err := c.XaRollback(ctx, c.xaBranchXid); err != nil {
-			// The branch may still be open; do not return this connection to the pool.
-			c.invalidate()
-			// The branch never reached XA PREPARE, so phase two does not need this
-			// physical connection: closing the session makes the database roll the
-			// branch back. Drop keeper ownership so database/sql can close it.
-			c.releaseIfNecessary()
-			if rollbackErr != nil {
-				rollbackErr = errors.Join(rollbackErr, err)
-			} else {
-				rollbackErr = err
-			}
-		} else {
-			c.rollBacked = true
+		status, rollbackErr := c.rollbackPhaseOne(ctx, xid)
+		if rollbackErr != nil {
+			c.finishFailedPhaseOne(xid, status)
+			return c.rollbackErrorHandle(xid.GetBranchId(), errors.Join(endErr, rollbackErr))
 		}
+		c.rollBacked = true
 	}
+	c.res.publishBranch(xid, false, branch.BranchStatusPhasetwoRollbacked)
 	c.cleanXABranchContext()
-
-	if rollbackErr != nil {
-		return c.rollbackErrorHandle(branchID, rollbackErr)
+	c.autoCommit = true
+	if endErr != nil {
+		return c.rollbackErrorHandle(xid.GetBranchId(), endErr)
 	}
-
 	return nil
+}
+
+func (c *XAConn) rollbackRegisteredBranch(ctx context.Context, xid XAXid, prepared bool) error {
+	c.keeperMu.Lock()
+	matching := c.xaBranchXid != nil && c.xaBranchXid.String() == xid.String()
+	active := matching && c.xaActive
+	recoverable := prepared || (matching && c.preparedForPhaseTwo)
+	c.keeperMu.Unlock()
+	if active {
+		return c.Rollback(ctx)
+	}
+	if !recoverable {
+		return fmt.Errorf("should NOT rollback on an inactive session")
+	}
+	status, err := c.res.executePhaseTwo(ctx, xid, xa.PhaseTwoRollback)
+	if status == branch.BranchStatusPhasetwoRollbacked {
+		return nil
+	}
+	if status == branch.BranchStatusPhasetwoCommitted {
+		return fmt.Errorf("XA branch %s already committed", xid.String())
+	}
+	return err
+}
+
+func (c *XAConn) commitRegisteredBranch(ctx context.Context, xid XAXid) error {
+	c.keeperMu.Lock()
+	active := c.xaBranchXid != nil && c.xaBranchXid.String() == xid.String() && c.xaActive
+	c.keeperMu.Unlock()
+	if !active {
+		return fmt.Errorf("should NOT commit on an inactive session")
+	}
+	return c.Commit(ctx)
+}
+
+func (c *XAConn) rollbackEndFlag() int {
+	if c.xaDBType() == types.DBTypeOracle {
+		return xa.TMSuccess
+	}
+	return xa.TMFail
 }
 
 func (c *XAConn) rollbackErrorHandle(branchID uint64, cause error) error {
@@ -657,53 +753,98 @@ func (c *XAConn) Commit(ctx context.Context) error {
 	if c.autoCommit {
 		return nil
 	}
-
 	if !c.xaActive || c.xaBranchXid == nil {
 		return fmt.Errorf("should NOT commit on an inactive session")
 	}
-
-	now := time.Now()
-
+	xid := c.xaBranchXid
 	if err := c.end(ctx, xa.TMSuccess); err != nil {
 		return c.commitErrorHandle(ctx, err)
 	}
-
-	if err := c.checkTimeout(now); err != nil {
+	if err := c.checkTimeout(time.Now()); err != nil {
 		return c.commitErrorHandle(ctx, err)
 	}
-
-	if err := c.xaResource.XAPrepare(ctx, c.xaBranchXid.String()); err != nil {
+	c.configureConnectionHold(ctx)
+	c.prepareAttempted = true
+	err := c.xaResource.XAPrepare(ctx, xid.String())
+	if errors.Is(err, xa.ErrXAReadOnly) {
+		c.finishCompletedTargetTx(true)
+		c.releaseIfNecessary()
+		c.cleanXABranchContext()
+		c.autoCommit = true
+		c.res.publishBranch(xid, false, branch.BranchStatusPhasetwoCommitted)
+		return nil
+	}
+	if err != nil {
 		return c.commitErrorHandle(ctx, err)
 	}
-
 	c.keeperMu.Lock()
 	c.prepareTime = time.Now()
 	c.preparedForPhaseTwo = true
-
-	// Phase-1 is done: this session no longer has an in-flight XA branch. Clear
-	// only the session-active flag so a subsequent autoCommit statement on a
-	// connection that was not transferred to the keeper can open a fresh branch.
-	// Held and temporarily cached branches remain addressable for phase two.
 	c.xaActive = false
 	c.keeperMu.Unlock()
-
+	c.keepIfNecessary()
+	c.keeperMu.Lock()
+	if !c.isConnKept {
+		c.cleanXABranchContextLocked()
+		c.tx = nil
+		c.autoCommit = true
+		c.txCtx = types.NewTxCtx()
+	}
+	c.keeperMu.Unlock()
+	c.res.publishBranch(xid, false, branch.BranchStatusUnknown)
 	return nil
 }
 
 func (c *XAConn) commitErrorHandle(ctx context.Context, cause error) error {
-	err := cause
-	if rollbackErr := c.XaRollback(ctx, c.xaBranchXid); rollbackErr != nil {
-		err = errors.Join(
-			cause,
-			fmt.Errorf("failed to rollback XA branch after commit failure xid:%s, err:%w", c.txCtx.XID, rollbackErr),
-		)
+	xid := c.xaBranchXid
+	if status, rollbackErr := c.rollbackPhaseOne(ctx, xid); rollbackErr != nil {
+		c.finishFailedPhaseOne(xid, status)
+		return errors.Join(cause, fmt.Errorf("failed to rollback XA branch after commit failure: %w", rollbackErr))
 	}
+	c.res.publishBranch(xid, false, branch.BranchStatusPhasetwoRollbacked)
 	c.cleanXABranchContext()
-	return err
+	c.autoCommit = true
+	return cause
+}
+
+func (c *XAConn) rollbackPhaseOne(ctx context.Context, xid XAXid) (branch.BranchStatus, error) {
+	status, err := c.runPhaseTwo(ctx, xid, false, xa.PhaseTwoRollback, nil)
+	if status == branch.BranchStatusPhasetwoRollbacked {
+		return status, nil
+	}
+	return status, err
+}
+
+func (c *XAConn) finishFailedPhaseOne(xid XAXid, status branch.BranchStatus) {
+	if isXATerminal(status) {
+		c.res.publishBranch(xid, false, status)
+		c.cleanXABranchContext()
+		c.autoCommit = true
+		return
+	}
+	c.failPhaseOne(xid, c.prepareAttempted)
+}
+
+func (c *XAConn) failPhaseOne(xid XAXid, mayBePrepared bool) {
+	c.keeperMu.Lock()
+	c.xaActive = false
+	if mayBePrepared && !c.physicalClosed && c.Conn.IsValid() {
+		c.preparedForPhaseTwo = true
+		c.prepareTime = time.Now()
+		c.shouldBeHeld = true
+		_ = c.res.Hold(xid.String(), c)
+		c.isConnKept = true
+		c.keeperMu.Unlock()
+	} else {
+		c.invalidate()
+		_ = c.closeForceLocked()
+		c.keeperMu.Unlock()
+	}
+	c.res.publishBranch(xid, true, branch.BranchStatusUnknown)
 }
 
 func (c *XAConn) ShouldBeHeld() bool {
-	return c.shouldBeHeld || c.res.GetDbType() == types.DBTypeUnknown
+	return c.shouldBeHeld || c.Conn == nil || c.res == nil || c.xaDBType() == types.DBTypeUnknown
 }
 
 func (c *XAConn) phaseTwoTimeoutSnapshot() (prepared bool, holdUntilPhaseTwo bool, preparedAt time.Time) {
@@ -738,10 +879,6 @@ func (c *XAConn) Close() error {
 	return c.closePhysicalLocked()
 }
 
-// CloseForce closes the physical connection and drops keeper ownership. It
-// never waits for database I/O: when a phase-two operation is in flight the
-// close is deferred to the goroutine that owns that operation, so the single
-// timeout checker loop cannot be stalled by a slow XA COMMIT/ROLLBACK.
 func (c *XAConn) CloseForce() error {
 	c.keeperMu.Lock()
 	defer c.keeperMu.Unlock()
@@ -825,12 +962,19 @@ func (c *XAConn) runPhaseTwo(
 		}
 	}
 
-	if c.physicalClosed {
+	if c.physicalClosed || (c.Conn != nil && !c.Conn.IsValid()) {
+		if !c.physicalClosed {
+			_ = c.closeForceLocked()
+		}
 		c.keeperMu.Unlock()
 		return branch.BranchStatusUnknown, driver.ErrBadConn
 	}
 	resource := c.xaResource
-	classifier, _ := c.xaErrorClassifier.(xa.XAPhaseTwoErrorClassifier)
+	if resource == nil {
+		c.keeperMu.Unlock()
+		return branch.BranchStatusUnknown, errXABranchBusy
+	}
+	classifier := c.xaErrorClassifier
 	done := make(chan struct{})
 	c.phaseTwoDone = done
 	c.keeperMu.Unlock()
@@ -838,9 +982,20 @@ func (c *XAConn) runPhaseTwo(
 	succeeded := false
 	status := branch.BranchStatus(branch.BranchStatusUnknown)
 	classification := xa.PhaseTwoRetryable
+	dead := false
 	defer func() {
+		if succeeded || isXATerminal(status) {
+			commit := operation == xa.PhaseTwoCommit
+			if isXATerminal(status) {
+				commit = status == branch.BranchStatusPhasetwoCommitted
+			}
+			c.finishCompletedTargetTx(commit)
+		}
 		c.keeperMu.Lock()
 		defer c.keeperMu.Unlock()
+		if checkTerminal && (succeeded || isXATerminal(status)) {
+			c.needsSessionCleanup = true
+		}
 		if succeeded {
 			if beforeRelease != nil {
 				beforeRelease()
@@ -850,11 +1005,23 @@ func (c *XAConn) runPhaseTwo(
 			setBranchStatus(xaXid.String(), status)
 			c.completePhaseTwoLocked()
 		}
-		if c.closeAfterPhaseTwo || classification == xa.PhaseTwoUnretryable {
+		if c.closeAfterPhaseTwo || dead || classification == xa.PhaseTwoUnretryable {
 			c.closeAfterPhaseTwo = false
 			if err := c.closeForceLocked(); err != nil {
 				log.Errorf("close XA connection deferred during phase two: %v", err)
 			}
+		}
+		for len(c.pendingStmtCloses) > 0 {
+			stmts := c.pendingStmtCloses
+			c.pendingStmtCloses = nil
+			closed := c.physicalClosed
+			c.keeperMu.Unlock()
+			if !closed {
+				for _, stmt := range stmts {
+					_ = stmt.Close()
+				}
+			}
+			c.keeperMu.Lock()
 		}
 		c.phaseTwoDone = nil
 		close(done)
@@ -867,8 +1034,9 @@ func (c *XAConn) runPhaseTwo(
 		err = resource.Rollback(ctx, xaXid.String())
 	}
 	succeeded = err == nil
-	if err != nil && checkTerminal && classifier != nil {
-		classification = classifier.ClassifyPhaseTwoError(operation, err)
+	dead = errors.Is(err, driver.ErrBadConn) || (c.Conn != nil && !c.Conn.IsValid())
+	if err != nil && classifier != nil {
+		classification = classifyXAError(classifier, operation, err)
 		switch classification {
 		case xa.PhaseTwoAlreadyCommitted:
 			status = branch.BranchStatusPhasetwoCommitted
@@ -884,9 +1052,23 @@ func (c *XAConn) runPhaseTwo(
 	return status, err
 }
 
+func classifyXAError(classifier xa.XAErrorClassifier, operation xa.PhaseTwoOperation, err error) xa.PhaseTwoErrorClassification {
+	if c, ok := classifier.(xa.XAPhaseTwoErrorClassifier); ok {
+		return c.ClassifyPhaseTwoError(operation, err)
+	}
+	if c, ok := classifier.(xa.XARollbackErrorClassifier); ok && c.IsAlreadyRollbacked(err) {
+		return xa.PhaseTwoAlreadyRolledBack
+	}
+	if c, ok := classifier.(xa.XACommitErrorClassifier); ok && c.IsAlreadyCommitted(err) {
+		return xa.PhaseTwoAlreadyCommitted
+	}
+	return xa.PhaseTwoRetryable
+}
+
 func (c *XAConn) completePhaseTwoLocked() {
 	c.releaseIfNecessaryLocked()
 	c.preparedForPhaseTwo = false
+	c.xaActive = false
 	if c.poolDiscarded {
 		if err := c.closePhysicalLocked(); err != nil {
 			log.Errorf("close discarded XA connection after phase two: %v", err)
@@ -899,8 +1081,126 @@ func (c *XAConn) closePhysicalLocked() error {
 		return nil
 	}
 	c.physicalClosed = true
+	releaseSlot := c.releaseRecoverySlot
+	c.releaseRecoverySlot = nil
+	if releaseSlot != nil {
+		defer releaseSlot()
+	}
 	if c.Conn == nil {
 		return nil
 	}
-	return c.Conn.Close()
+	c.invalidate()
+	c.keeperMu.Unlock()
+	err := c.targetConn.Close()
+	c.keeperMu.Lock()
+	return err
+}
+
+func (c *XAConn) checkBusinessUse(begin bool) error {
+	c.keeperMu.Lock()
+	defer c.keeperMu.Unlock()
+	if c.physicalClosed || (c.Conn != nil && c.invalid.Load()) {
+		return driver.ErrBadConn
+	}
+	if c.preparedForPhaseTwo || c.isConnKept || c.phaseTwoDone != nil || c.phaseOneStarting || (begin && c.xaActive) {
+		return errXABranchBusy
+	}
+	if c.needsSessionCleanup {
+		c.autoCommit = true
+		c.txCtx = types.NewTxCtx()
+		c.tx = nil
+		c.needsSessionCleanup = false
+	}
+	return nil
+}
+
+func (c *XAConn) beforeBusinessSQL(query string) error {
+	if err := c.checkBusinessUse(false); err != nil {
+		return err
+	}
+	fields := strings.Fields(strings.ToUpper(strings.TrimSpace(query)))
+	safe := len(fields) > 0 && !strings.ContainsAny(query, ";#") && !strings.Contains(query, "/*") && !strings.Contains(query, "--")
+	if safe {
+		switch fields[0] {
+		case "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE":
+		default:
+			safe = false
+		}
+	}
+	if !safe {
+		c.keeperMu.Lock()
+		c.detachOnPrepareKnown = false
+		c.keeperMu.Unlock()
+	}
+	return nil
+}
+
+func isNativeMySQLConn(conn driver.Conn) bool {
+	t := reflect.TypeOf(conn)
+	return t != nil && t.Kind() == reflect.Ptr && t.Elem().PkgPath() == "github.com/go-sql-driver/mysql"
+}
+
+func (c *XAConn) IsValid() bool {
+	c.keeperMu.Lock()
+	defer c.keeperMu.Unlock()
+	if c.physicalClosed || c.invalid.Load() {
+		return false
+	}
+	if c.phaseTwoDone != nil || c.isConnKept {
+		return true
+	}
+	return c.Conn.IsValid()
+}
+
+func (c *XAConn) finishTargetTx(commit bool) error {
+	if c.xaDBType() != types.DBTypeOracle || c.tx == nil {
+		return nil
+	}
+	tx, ok := c.tx.(*Tx)
+	if !ok || tx.target == nil {
+		return nil
+	}
+	c.tx = nil
+	c.keeperMu.Lock()
+	c.needsSessionCleanup = true
+	c.keeperMu.Unlock()
+	if commit {
+		return tx.target.Commit()
+	}
+	return tx.target.Rollback()
+}
+
+func (c *XAConn) finishCompletedTargetTx(commit bool) {
+	if err := c.finishTargetTx(commit); err != nil {
+		c.invalidate()
+		log.Errorf("finish target transaction after XA completion: %v", err)
+	}
+}
+
+func (c *XAConn) xaDBType() types.DBType {
+	if c.Conn == nil {
+		return types.DBTypeUnknown
+	}
+	if c.dbType != 0 && c.dbType != types.DBTypeUnknown {
+		return c.dbType
+	}
+	if c.res != nil {
+		return c.res.GetDbType()
+	}
+	return types.DBTypeUnknown
+}
+
+func (c *XAConn) closeStatement(stmt driver.Stmt) error {
+	c.keeperMu.Lock()
+	if c.physicalClosed {
+		c.keeperMu.Unlock()
+		return nil
+	}
+	if c.preparedForPhaseTwo || c.phaseTwoDone != nil {
+		c.pendingStmtCloses = append(c.pendingStmtCloses, stmt)
+		c.keeperMu.Unlock()
+		return nil
+	}
+	c.keeperMu.Unlock()
+	return stmt.Close()
 }

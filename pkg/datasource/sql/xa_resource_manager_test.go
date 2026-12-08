@@ -290,14 +290,15 @@ func newPhaseTwoTestManager(
 			res:        dbResource,
 			dbType:     types.DBTypeMySQL,
 		},
-		xaResource:        resource,
-		xaErrorClassifier: classifier,
-		xaBranchXid:       xaID,
-		shouldBeHeld:      true,
-		isConnKept:        true,
-		prepareTime:       time.Now(),
-		xaActive:          false,
-		rollBacked:        false,
+		xaResource:          resource,
+		xaErrorClassifier:   classifier,
+		xaBranchXid:         xaID,
+		shouldBeHeld:        true,
+		isConnKept:          true,
+		prepareTime:         time.Now(),
+		xaActive:            false,
+		rollBacked:          false,
+		preparedForPhaseTwo: true,
 	}
 	assert.NoError(t, dbResource.Hold(xaID.String(), xaConn))
 
@@ -779,6 +780,7 @@ func TestXAResourceManager_TimeoutRollbackThenTCRollbackTreatsNOTAAsSuccess(t *t
 	assert.Equal(t, 0, localResource.prepareCalls)
 	_, ownerStillHeld := dbResource.Lookup(xaID.String())
 	assert.False(t, ownerStillHeld)
+	branchStatusCache.Remove(xaID.String())
 
 	status, err := manager.BranchRollback(context.Background(), branchResource)
 
@@ -821,104 +823,72 @@ func TestXAResourceManager_CachedTerminalStatusMakesPhaseTwoIdempotent(t *testin
 }
 
 func TestXAResourceManager_ConcurrentPhaseTwoCallbacksAreIdempotent(t *testing.T) {
-	t.Run("same-direction commit executes once", func(t *testing.T) {
-		xaResource := &blockingPhaseTwoTestXAResource{
-			commitEntered: make(chan struct{}),
-			releaseCommit: make(chan struct{}),
-		}
-		manager, resource, _ := newPhaseTwoTestManager(t, xaResource)
-
-		type result struct {
-			status branch.BranchStatus
-			err    error
-		}
-		results := make(chan result, 2)
-		go func() {
-			status, err := manager.BranchCommit(context.Background(), resource)
-			results <- result{status: status, err: err}
-		}()
-		<-xaResource.commitEntered
-		go func() {
-			status, err := manager.BranchCommit(context.Background(), resource)
-			results <- result{status: status, err: err}
-		}()
-
-		close(xaResource.releaseCommit)
-		first := <-results
-		second := <-results
-		assert.NoError(t, first.err)
-		assert.NoError(t, second.err)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, first.status)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, second.status)
-		assert.Equal(t, 1, xaResource.commitCalls)
-	})
-
-	t.Run("same-direction rollback executes once", func(t *testing.T) {
-		xaResource := &blockingPhaseTwoTestXAResource{
-			rollbackEntered: make(chan struct{}),
-			releaseRollback: make(chan struct{}),
-		}
-		manager, resource, _ := newPhaseTwoTestManager(t, xaResource)
-
-		type result struct {
-			status branch.BranchStatus
-			err    error
-		}
-		results := make(chan result, 2)
-		go func() {
-			status, err := manager.BranchRollback(context.Background(), resource)
-			results <- result{status: status, err: err}
-		}()
-		<-xaResource.rollbackEntered
-		go func() {
-			status, err := manager.BranchRollback(context.Background(), resource)
-			results <- result{status: status, err: err}
-		}()
-
-		close(xaResource.releaseRollback)
-		first := <-results
-		second := <-results
-		assert.NoError(t, first.err)
-		assert.NoError(t, second.err)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, first.status)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, second.status)
-		assert.Equal(t, 1, xaResource.rollbackCalls)
-	})
-
-	t.Run("opposite-direction callback observes committed terminal state", func(t *testing.T) {
-		xaResource := &blockingPhaseTwoTestXAResource{
-			commitEntered: make(chan struct{}),
-			releaseCommit: make(chan struct{}),
-		}
-		manager, resource, _ := newPhaseTwoTestManager(t, xaResource)
-
-		type commitResult struct {
-			status branch.BranchStatus
-			err    error
-		}
-		commitDone := make(chan commitResult, 1)
-		go func() {
-			status, err := manager.BranchCommit(context.Background(), resource)
-			commitDone <- commitResult{status: status, err: err}
-		}()
-		<-xaResource.commitEntered
-
-		rollbackDone := make(chan commitResult, 1)
-		go func() {
-			status, err := manager.BranchRollback(context.Background(), resource)
-			rollbackDone <- commitResult{status: status, err: err}
-		}()
-		close(xaResource.releaseCommit)
-
-		commit := <-commitDone
-		rollback := <-rollbackDone
-		assert.NoError(t, commit.err)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, commit.status)
-		assert.Error(t, rollback.err)
-		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbackFailedUnretryable, rollback.status)
-		assert.Equal(t, 1, xaResource.commitCalls)
-		assert.Equal(t, 0, xaResource.rollbackCalls)
-	})
+	for _, test := range []struct {
+		name         string
+		firstCommit  bool
+		secondCommit bool
+		wantFirst    branch.BranchStatus
+		wantSecond   branch.BranchStatus
+		secondError  bool
+	}{
+		{name: "same-direction commit executes once", firstCommit: true, secondCommit: true, wantFirst: branch.BranchStatusPhasetwoCommitted, wantSecond: branch.BranchStatusPhasetwoCommitted},
+		{name: "same-direction rollback executes once", wantFirst: branch.BranchStatusPhasetwoRollbacked, wantSecond: branch.BranchStatusPhasetwoRollbacked},
+		{name: "opposite-direction callback observes committed terminal state", firstCommit: true, wantFirst: branch.BranchStatusPhasetwoCommitted, wantSecond: branch.BranchStatusPhasetwoRollbackFailedUnretryable, secondError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			resource := &blockingPhaseTwoTestXAResource{
+				commitEntered: entered, releaseCommit: release, rollbackEntered: entered, releaseRollback: release,
+			}
+			manager, branchResource, _ := newPhaseTwoTestManager(t, resource)
+			var workers sync.WaitGroup
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(func() { unblock(); awaitPhaseTwoWorkers(t, &workers) })
+			firstCallback, secondCallback := manager.BranchRollback, manager.BranchRollback
+			if test.firstCommit {
+				firstCallback = manager.BranchCommit
+			}
+			if test.secondCommit {
+				secondCallback = manager.BranchCommit
+			}
+			firstDone, secondDone := make(chan phaseTwoCallbackResult, 1), make(chan phaseTwoCallbackResult, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				status, err := firstCallback(context.Background(), branchResource)
+				firstDone <- phaseTwoCallbackResult{status, err}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first callback did not start its XA operation")
+			}
+			waitContext := &phaseTwoWaitContext{Context: context.Background(), entered: make(chan struct{})}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				status, err := secondCallback(waitContext, branchResource)
+				secondDone <- phaseTwoCallbackResult{status, err}
+			}()
+			select {
+			case <-waitContext.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("second callback did not enter the phase-two wait")
+			}
+			unblock()
+			first, second := awaitPhaseTwoResult(t, firstDone), awaitPhaseTwoResult(t, secondDone)
+			assert.NoError(t, first.err)
+			assert.Equal(t, test.wantFirst, first.status)
+			assert.Equal(t, test.wantSecond, second.status)
+			if test.secondError {
+				assert.Error(t, second.err)
+			} else {
+				assert.NoError(t, second.err)
+			}
+			assert.Equal(t, 1, resource.commitCalls+resource.rollbackCalls)
+		})
+	}
 }
 
 func TestXAResourceManager_TerminalClassificationSerializesCallbacks(t *testing.T) {
@@ -1255,6 +1225,119 @@ func TestXAResourceManager_FinishBranchErrorUsesCorrectDirection(t *testing.T) {
 	assert.EqualValues(t, branch.BranchStatusPhasetwoRollbackFailedRetryable, rollbackStatus)
 }
 
+func TestXAResourceManager_RecoveryCallbacksSerializeWithoutKeeper(t *testing.T) {
+	for _, callbacks := range []struct {
+		name         string
+		firstCommit  bool
+		secondCommit bool
+	}{
+		{name: "duplicate commit", firstCommit: true, secondCommit: true},
+		{name: "duplicate rollback"},
+		{name: "rollback after commit", firstCommit: true},
+		{name: "commit after rollback", secondCommit: true},
+	} {
+		t.Run(callbacks.name, func(t *testing.T) {
+			withBranchStatusCache(t)
+			controller := gomock.NewController(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			var workers sync.WaitGroup
+			t.Cleanup(func() { unblock(); awaitPhaseTwoWorkers(t, &workers) })
+			branchResource := rm.BranchResource{
+				BranchType: branch.BranchTypeXA, Xid: "recovery-serialized", BranchId: 711, ResourceId: "recovery-resource",
+			}
+			xid := XaIdBuild(branchResource.Xid, uint64(branchResource.BranchId))
+			physical := mock.NewMockTestDriverConn(controller)
+			query := "XA ROLLBACK '" + xid.String() + "'"
+			if callbacks.firstCommit {
+				query = "XA COMMIT '" + xid.String() + "'"
+			}
+			physical.EXPECT().ExecContext(gomock.Any(), query, gomock.Any()).DoAndReturn(
+				func(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+					close(entered)
+					<-release
+					return driver.ResultNoRows, nil
+				}).Times(1)
+			physical.EXPECT().Close().Return(nil).Times(1)
+			connector := mock.NewMockTestDriverConnector(controller)
+			connector.EXPECT().Connect(gomock.Any()).Return(physical, nil).Times(1)
+			resource := &DBResource{resourceID: branchResource.ResourceId, dbType: types.DBTypeMySQL, connector: connector}
+			manager := &XAResourceManager{}
+			manager.resourceCache.Store(resource.resourceID, resource)
+			first, second := manager.BranchRollback, manager.BranchRollback
+			if callbacks.firstCommit {
+				first = manager.BranchCommit
+			}
+			if callbacks.secondCommit {
+				second = manager.BranchCommit
+			}
+			firstResult, secondResult := make(chan phaseTwoCallbackResult, 1), make(chan phaseTwoCallbackResult, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				status, err := first(context.Background(), branchResource)
+				firstResult <- phaseTwoCallbackResult{status: status, err: err}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("recovery operation did not start")
+			}
+			waitContext := &phaseTwoWaitContext{Context: context.Background(), entered: make(chan struct{})}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				status, err := second(waitContext, branchResource)
+				secondResult <- phaseTwoCallbackResult{status: status, err: err}
+			}()
+			select {
+			case <-waitContext.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("second recovery callback did not wait")
+			}
+			unblock()
+			firstCompleted := awaitPhaseTwoResult(t, firstResult)
+			require.NoError(t, firstCompleted.err)
+			wantFirst := branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked)
+			if callbacks.firstCommit {
+				wantFirst = branch.BranchStatusPhasetwoCommitted
+			}
+			assert.Equal(t, wantFirst, firstCompleted.status)
+			secondCompleted := awaitPhaseTwoResult(t, secondResult)
+			if callbacks.firstCommit == callbacks.secondCommit {
+				require.NoError(t, secondCompleted.err)
+				assert.Equal(t, wantFirst, secondCompleted.status)
+			} else {
+				require.Error(t, secondCompleted.err)
+				wantSecond := branch.BranchStatus(branch.BranchStatusPhasetwoRollbackFailedUnretryable)
+				if callbacks.secondCommit {
+					wantSecond = branch.BranchStatusPhasetwoCommitFailedUnretryable
+				}
+				assert.Equal(t, wantSecond, secondCompleted.status)
+			}
+		})
+	}
+}
+
+func TestXAResourceManager_CachedTerminalReleasesLateCallbackRecord(t *testing.T) {
+	for _, terminal := range []branch.BranchStatus{branch.BranchStatusPhasetwoCommitted, branch.BranchStatusPhasetwoRollbacked} {
+		t.Run(fmt.Sprint(terminal), func(t *testing.T) {
+			withBranchStatusCache(t)
+			resource := &DBResource{resourceID: "late-callback", dbType: types.DBTypeMySQL}
+			xid := XaIdBuild("late-terminal-callback", 712)
+			setBranchStatus(xid.String(), terminal)
+			status, err := resource.executePhaseTwo(context.Background(), xid, xa.PhaseTwoCommit)
+			require.NoError(t, err)
+			assert.Equal(t, terminal, status)
+			resource.branchMu.Lock()
+			remaining := len(resource.branches)
+			resource.branchMu.Unlock()
+			assert.Zero(t, remaining, "a cached terminal result must release the late callback's transient branch record")
+		})
+	}
+}
+
 type mysqlXAIntegrationSession struct {
 	version      string
 	connectionID uint64
@@ -1410,41 +1493,176 @@ func TestMySQLXAIntegration(t *testing.T) {
 			t.Run("consecutive_local_rollbacks", func(t *testing.T) {
 				mysqlXAIntegrationPoolReuse(t, environment, mode)
 			})
+			t.Run("killed_prepared_owner", func(t *testing.T) {
+				mysqlXAIntegrationKilledOwner(t, environment, mode)
+			})
 		})
 	}
-	t.Run("actual_session_overrides_resource_default", func(t *testing.T) {
-		fixture := newMySQLXAIntegrationFixture(t, environment, "ON")
-		require.False(t, fixture.resource.shouldBeHeld)
+	t.Run("detached_branches_reuse_single_connection", func(t *testing.T) {
+		mysqlXAIntegrationDetachedPool(t, environment)
+	})
+	for _, mutation := range []string{"Exec", "Query", "Raw", "Stmt", "executable_comment"} {
+		t.Run("actual_session_overrides_resource_default/"+mutation, func(t *testing.T) {
+			fixture := newMySQLXAIntegrationFixture(t, environment, "ON")
+			require.False(t, fixture.resource.shouldBeHeld)
+			connection, owner, session := fixture.checkout(t)
+			var statement *gosql.Stmt
+			if mutation == "Stmt" {
+				var err error
+				statement, err = connection.PrepareContext(fixture.ctx, "SET SESSION xa_detach_on_prepare=OFF")
+				require.NoError(t, err)
+				t.Cleanup(func() { statement.Close() })
+			}
+			warmup, _, _ := fixture.begin(t, connection, owner)
+			require.NoError(t, warmup.Rollback())
+			if statement == nil {
+				require.NoError(t, connection.Close())
+				var reusedSession mysqlXAIntegrationSession
+				connection, owner, reusedSession = fixture.checkout(t)
+				require.Equal(t, session.connectionID, reusedSession.connectionID)
+			}
+			var err error
+			switch mutation {
+			case "Exec":
+				_, err = connection.ExecContext(fixture.ctx, "SET SESSION xa_detach_on_prepare=OFF")
+			case "Query":
+				var rows *gosql.Rows
+				rows, err = connection.QueryContext(fixture.ctx, "SET SESSION xa_detach_on_prepare=OFF")
+				if rows != nil {
+					require.NoError(t, rows.Close())
+				}
+			case "Raw":
+				err = connection.Raw(func(raw interface{}) error {
+					_, err := raw.(*XAConn).Conn.ExecContext(fixture.ctx, "SET SESSION xa_detach_on_prepare=OFF", nil)
+					return err
+				})
+			case "Stmt":
+				_, err = statement.ExecContext(fixture.ctx)
+				require.NoError(t, statement.Close())
+			case "executable_comment":
+				_, err = connection.ExecContext(fixture.ctx, "/*!80029 SET SESSION xa_detach_on_prepare=OFF */")
+			}
+			require.NoError(t, err)
+			var actual mysqlXAIntegrationSession
+			require.NoError(t, connection.QueryRowContext(fixture.ctx,
+				"SELECT VERSION(), CONNECTION_ID(), @@session.xa_detach_on_prepare").Scan(&actual.version, &actual.connectionID, &actual.detach))
+			require.Equal(t, session.connectionID, actual.connectionID)
+			require.Equal(t, 0, actual.detach)
+			transaction, activeBranch, rowID := fixture.begin(t, connection, owner)
+			require.True(t, owner.ShouldBeHeld(), "the actual OFF session must override the resource's ON default")
+			require.NoError(t, transaction.Commit())
+			fixture.assertRecovered(t, activeBranch.xaID.String(), true)
+			require.NoError(t, connection.Close())
+			replacement, _, replacementSession := fixture.checkout(t)
+			require.NotEqual(t, session.connectionID, replacementSession.connectionID)
+			require.NoError(t, replacement.Close())
+			fixture.manager.closeTimedOutPhaseTwoConnections(time.Now().Add(2 * time.Second))
+			require.True(t, owner.isKept())
+			require.False(t, owner.physicalClosed)
+			status, err := fixture.manager.BranchRollback(fixture.ctx, activeBranch.resource)
+			require.NoError(t, err)
+			assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
+			assert.Empty(t, fixture.recorder.snapshot())
+			fixture.assertRow(t, rowID, 0)
+			fixture.assertRecovered(t, activeBranch.xaID.String(), false)
+			fixture.assertQueryLog(t, session.connectionID, "SELECT @@session.xa_detach_on_prepare", "SELECT @@session.xa_detach_on_prepare")
+			fixture.assertQueryLog(t, session.connectionID, "XA ROLLBACK '"+activeBranch.xaID.String()+"'")
+			t.Logf("resource_default=ON actual_session=OFF xid=%s owner_connection_id=%d pool_replacement_connection_id=%d",
+				activeBranch.xaID.String(), session.connectionID, replacementSession.connectionID)
+		})
+	}
+}
+
+func mysqlXAIntegrationDetachedPool(t *testing.T, environment *mysqlXAIntegrationEnvironment) {
+	fixture := newMySQLXAIntegrationFixture(t, environment, "ON")
+	type pendingBranch struct {
+		branch mysqlXAIntegrationBranch
+		rowID  int64
+	}
+	var pending []pendingBranch
+	var physicalID uint64
+	var originalOwner *XAConn
+	for index := 0; index < 4; index++ {
 		connection, owner, session := fixture.checkout(t)
-		_, err := connection.ExecContext(fixture.ctx, "SET SESSION xa_detach_on_prepare=OFF")
-		require.NoError(t, err)
-		var actual mysqlXAIntegrationSession
-		require.NoError(t, connection.QueryRowContext(fixture.ctx,
-			"SELECT VERSION(), CONNECTION_ID(), @@session.xa_detach_on_prepare").Scan(&actual.version, &actual.connectionID, &actual.detach))
-		require.Equal(t, session.connectionID, actual.connectionID)
-		require.Equal(t, 0, actual.detach)
+		if index == 0 {
+			physicalID, originalOwner = session.connectionID, owner
+		} else {
+			require.Equal(t, physicalID, session.connectionID)
+			require.Same(t, originalOwner, owner)
+		}
 		transaction, activeBranch, rowID := fixture.begin(t, connection, owner)
-		require.True(t, owner.ShouldBeHeld(), "the actual OFF session must override the resource's ON default")
 		require.NoError(t, transaction.Commit())
+		assert.False(t, owner.isKept())
+		assert.Nil(t, owner.xaBranchXid)
+		assert.False(t, owner.physicalClosed)
 		fixture.assertRecovered(t, activeBranch.xaID.String(), true)
+		fixture.assertRow(t, rowID, 0)
+		pending = append(pending, pendingBranch{activeBranch, rowID})
 		require.NoError(t, connection.Close())
-		replacement, _, replacementSession := fixture.checkout(t)
-		require.NotEqual(t, session.connectionID, replacementSession.connectionID)
-		require.NoError(t, replacement.Close())
-		fixture.manager.closeTimedOutPhaseTwoConnections(time.Now().Add(2 * time.Second))
-		require.True(t, owner.isKept())
-		require.False(t, owner.physicalClosed)
+		assert.Equal(t, 1, fixture.pool.Stats().OpenConnections)
+		retained := 0
+		fixture.resource.GetKeeper().Range(func(interface{}, interface{}) bool { retained++; return true })
+		assert.Zero(t, retained)
+	}
+	fixture.assertQueryLog(t, physicalID, "SELECT @@session.xa_detach_on_prepare")
+	for index, active := range pending {
+		callback := fixture.manager.BranchRollback
+		wantStatus := branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked)
+		wantRows := 0
+		if index%2 == 0 {
+			callback = fixture.manager.BranchCommit
+			wantStatus, wantRows = branch.BranchStatusPhasetwoCommitted, 1
+		}
+		status, err := callback(fixture.ctx, active.branch.resource)
+		require.NoError(t, err)
+		assert.Equal(t, wantStatus, status)
+		fixture.assertRow(t, active.rowID, wantRows)
+		fixture.assertRecovered(t, active.branch.xaID.String(), false)
+	}
+	require.Len(t, fixture.recorder.snapshot(), len(pending))
+	connection, owner, session := fixture.checkout(t)
+	assert.Equal(t, physicalID, session.connectionID)
+	assert.Same(t, originalOwner, owner)
+	require.NoError(t, connection.Close())
+	t.Logf("detached_prepared_branches=%d pooled_connection_id=%d open_pool_connections=%d", len(pending), physicalID, fixture.pool.Stats().OpenConnections)
+}
+
+func mysqlXAIntegrationKilledOwner(t *testing.T, environment *mysqlXAIntegrationEnvironment, mode string) {
+	fixture := newMySQLXAIntegrationFixture(t, environment, mode)
+	connection, owner, session := fixture.checkout(t)
+	transaction, activeBranch, rowID := fixture.begin(t, connection, owner)
+	require.NoError(t, transaction.Commit())
+	fixture.assertRecovered(t, activeBranch.xaID.String(), true)
+	require.NoError(t, connection.Close())
+	_, err := fixture.env.admin.ExecContext(fixture.ctx, "KILL CONNECTION "+strconv.FormatUint(session.connectionID, 10))
+	require.NoError(t, err)
+	if mode == "ON" {
+		status, err := fixture.manager.BranchCommit(fixture.ctx, activeBranch.resource)
+		require.NoError(t, err)
+		assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, status)
+		fixture.assertRow(t, rowID, 1)
+		assert.False(t, owner.isKept())
+	} else {
 		status, err := fixture.manager.BranchRollback(fixture.ctx, activeBranch.resource)
+		require.Error(t, err)
+		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbackFailedRetryable, status)
+		assert.False(t, owner.isKept())
+		assert.True(t, owner.physicalClosed)
+		assert.False(t, owner.IsValid())
+		cached, err := branchStatus(activeBranch.xaID.String())
+		require.NoError(t, err)
+		assert.EqualValues(t, branch.BranchStatusUnknown, cached)
+		recovered, err := mysqlXAIntegrationRecover(fixture.ctx, fixture.env.admin)
+		require.NoError(t, err)
+		t.Logf("mode=OFF killed_owner_connection_id=%d xid_present_after_disconnect=%t", session.connectionID, recovered[activeBranch.xaID.String()])
+		status, err = fixture.manager.BranchRollback(fixture.ctx, activeBranch.resource)
 		require.NoError(t, err)
 		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
-		assert.Empty(t, fixture.recorder.snapshot())
 		fixture.assertRow(t, rowID, 0)
-		fixture.assertRecovered(t, activeBranch.xaID.String(), false)
-		fixture.assertQueryLog(t, session.connectionID, "SELECT @@session.xa_detach_on_prepare")
-		fixture.assertQueryLog(t, session.connectionID, "XA ROLLBACK '"+activeBranch.xaID.String()+"'")
-		t.Logf("resource_default=ON actual_session=OFF xid=%s owner_connection_id=%d pool_replacement_connection_id=%d",
-			activeBranch.xaID.String(), session.connectionID, replacementSession.connectionID)
-	})
+	}
+	fixture.assertRecovered(t, activeBranch.xaID.String(), false)
+	require.Len(t, fixture.recorder.snapshot(), 1)
+	assert.NotEqual(t, session.connectionID, fixture.recorder.snapshot()[0].connectionID)
 }
 
 func newMySQLXAIntegrationFixture(t *testing.T, environment *mysqlXAIntegrationEnvironment, mode string) *mysqlXAIntegrationFixture {
@@ -1609,20 +1827,26 @@ func mysqlXAIntegrationPrepared(t *testing.T, environment *mysqlXAIntegrationEnv
 	assert.EqualValues(t, branch.BranchStatusPhaseoneDone, fixture.reports[0].Status)
 	fixture.assertRow(t, rowID, 0)
 	fixture.assertRecovered(t, activeBranch.xaID.String(), true)
-	assert.True(t, owner.isKept())
+	assert.Equal(t, mode == "OFF", owner.isKept())
 	require.NoError(t, connection.Close())
 	replacement, replacementOwner, replacementSession := fixture.checkout(t)
-	assert.NotEqual(t, session.connectionID, replacementSession.connectionID)
-	assert.NotSame(t, owner, replacementOwner)
-	assert.True(t, owner.isKept())
+	if mode == "ON" {
+		assert.Equal(t, session.connectionID, replacementSession.connectionID)
+		assert.Same(t, owner, replacementOwner)
+		assert.Nil(t, owner.xaBranchXid)
+	} else {
+		assert.NotEqual(t, session.connectionID, replacementSession.connectionID)
+		assert.NotSame(t, owner, replacementOwner)
+	}
+	assert.Equal(t, mode == "OFF", owner.isKept())
 	assert.False(t, owner.physicalClosed)
-	assert.True(t, owner.poolDiscarded)
+	assert.Equal(t, mode == "OFF", owner.poolDiscarded)
 	require.NoError(t, replacement.Close())
 	if timeout {
 		fixture.manager.closeTimedOutPhaseTwoConnections(time.Now().Add(2 * time.Second))
 		_, held := fixture.resource.Lookup(activeBranch.xaID.String())
 		assert.Equal(t, mode == "OFF", held)
-		assert.Equal(t, mode == "ON", owner.physicalClosed)
+		assert.False(t, owner.physicalClosed)
 		fixture.assertRecovered(t, activeBranch.xaID.String(), true)
 	}
 	callback, opposite := fixture.manager.BranchRollback, fixture.manager.BranchCommit
@@ -1647,10 +1871,10 @@ func mysqlXAIntegrationPrepared(t *testing.T, environment *mysqlXAIntegrationEnv
 	fixture.assertRow(t, rowID, wantRows)
 	fixture.assertRecovered(t, activeBranch.xaID.String(), false)
 	assert.False(t, owner.isKept())
-	assert.True(t, owner.physicalClosed)
+	assert.Equal(t, mode == "OFF", owner.physicalClosed)
 	phaseTwoConnectionID := session.connectionID
 	recoverySessions := fixture.recorder.snapshot()
-	if timeout && mode == "ON" {
+	if mode == "ON" {
 		require.Len(t, recoverySessions, 1)
 		fixture.assertSession(t, recoverySessions[0])
 		phaseTwoConnectionID = recoverySessions[0].connectionID
@@ -1683,7 +1907,7 @@ func mysqlXAIntegrationPoolReuse(t *testing.T, environment *mysqlXAIntegrationEn
 		fixture.assertRow(t, rowID, 0)
 		fixture.assertRecovered(t, activeBranch.xaID.String(), false)
 		status, err := fixture.manager.BranchRollback(fixture.ctx, activeBranch.resource)
-		require.NoError(t, err, "TC rollback must accept real MySQL XAER_NOTA after local rollback")
+		require.NoError(t, err, "TC rollback must accept the locally confirmed rollback")
 		assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
 		status, err = fixture.manager.BranchRollback(fixture.ctx, activeBranch.resource)
 		require.NoError(t, err)
@@ -1700,7 +1924,7 @@ func mysqlXAIntegrationPoolReuse(t *testing.T, environment *mysqlXAIntegrationEn
 	for _, report := range fixture.reports {
 		assert.EqualValues(t, branch.BranchStatusPhaseoneFailed, report.Status)
 	}
-	assert.Len(t, fixture.recorder.snapshot(), 2)
+	assert.Empty(t, fixture.recorder.snapshot())
 }
 
 func mysqlXAIntegrationRecover(ctx context.Context, admin *gosql.DB) (map[string]bool, error) {
@@ -1762,6 +1986,721 @@ func (fixture *mysqlXAIntegrationFixture) cleanup(t *testing.T) {
 	if assert.NoError(t, err) {
 		for _, activeBranch := range fixture.branches {
 			assert.False(t, recovered[activeBranch.xaID.String()], "XA branch remains after cleanup: %s", activeBranch.xaID.String())
+		}
+	}
+}
+
+type fakeXAResource struct {
+	commitXIDs   []string
+	rollbackXIDs []string
+	endFlags     []int
+	commitErr    error
+	endErr       error
+	prepareErr   error
+	rollbackErr  error
+}
+
+func (f *fakeXAResource) Commit(_ context.Context, xid string, _ bool) error {
+	f.commitXIDs = append(f.commitXIDs, xid)
+	return f.commitErr
+}
+
+func (f *fakeXAResource) End(_ context.Context, _ string, flags int) error {
+	f.endFlags = append(f.endFlags, flags)
+	return f.endErr
+}
+
+func (f *fakeXAResource) Forget(context.Context, string) error {
+	return nil
+}
+
+func (f *fakeXAResource) GetTransactionTimeout() time.Duration {
+	return 0
+}
+
+func (f *fakeXAResource) IsSameRM(context.Context, xa.XAResource) bool {
+	return false
+}
+
+func (f *fakeXAResource) XAPrepare(context.Context, string) error {
+	return f.prepareErr
+}
+
+func (f *fakeXAResource) Recover(context.Context, int) ([]string, error) {
+	return nil, nil
+}
+
+func (f *fakeXAResource) Rollback(_ context.Context, xid string) error {
+	f.rollbackXIDs = append(f.rollbackXIDs, xid)
+	return f.rollbackErr
+}
+
+func (f *fakeXAResource) SetTransactionTimeout(time.Duration) bool {
+	return false
+}
+
+func (f *fakeXAResource) Start(context.Context, string, int) error {
+	return nil
+}
+
+type fakeXAErrorClassifier struct {
+	alreadyRollbacked error
+}
+
+func (f fakeXAErrorClassifier) IsAlreadyEnded(err error) bool {
+	return f.IsAlreadyRollbacked(err)
+}
+
+func (f fakeXAErrorClassifier) IsAlreadyCommitted(err error) bool {
+	return false
+}
+
+func (f fakeXAErrorClassifier) IsAlreadyRollbacked(err error) bool {
+	return f.alreadyRollbacked != nil && errors.Is(err, f.alreadyRollbacked)
+}
+
+type closeTrackingConn struct {
+	closeCalls int
+}
+
+func (c *closeTrackingConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closeCalls++
+	return nil
+}
+
+func (c *closeTrackingConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestDBResource_ConnectionForXA_UsesResourceDBType(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().Close().AnyTimes().Return(nil)
+
+	mockConnector := mock.NewMockTestDriverConnector(ctrl)
+	mockConnector.EXPECT().Connect(gomock.Any()).Return(mockConn, nil)
+
+	resource := &DBResource{
+		connector: mockConnector,
+		dbType:    types.DBTypeOracle,
+	}
+
+	xaConn, err := resource.ConnectionForXA(context.Background(), XaIdBuild("global-xid", 9))
+	require.NoError(t, err)
+	require.NotNil(t, xaConn)
+	assert.IsType(t, &xa.OracleXAConn{}, xaConn.xaResource)
+	assert.IsType(t, &xa.OracleXAErrorClassifier{}, xaConn.xaErrorClassifier)
+	assert.Equal(t, "global-xid-9", xaConn.xaBranchXid.String())
+}
+
+func TestDBResource_ConnectionForXA_ReturnsHeldConnectionForRetry(t *testing.T) {
+	resource := &DBResource{}
+	held := &XAConn{}
+	xaID := XaIdBuild("held-xid", 7)
+
+	require.NoError(t, resource.Hold(xaID.String(), held))
+
+	got, err := resource.ConnectionForXA(context.Background(), xaID)
+	require.NoError(t, err)
+	assert.Same(t, held, got)
+}
+
+func TestDBResource_InitMarksOracleAsHeld(t *testing.T) {
+	resource, err := newResource(withDBType(types.DBTypeOracle))
+	require.NoError(t, err)
+	assert.True(t, resource.IsShouldBeHeld())
+}
+
+func TestXAResourceManager_BranchCommit_UsesMappedXidAndReleasesHeldConnection(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("commit-xid", 21)
+	fakeResource := &fakeXAResource{}
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-commit",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchCommit(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, status)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.commitXIDs)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Equal(t, 1, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchCommit_ReturnsCommitFailureWhenFinishBranchFails(t *testing.T) {
+	withBranchStatusCache(t)
+	manager := &XAResourceManager{}
+
+	status, err := manager.BranchCommit(context.Background(), rm.BranchResource{
+		ResourceId: "missing-resource",
+		Xid:        "commit-xid",
+		BranchId:   23,
+	})
+
+	require.Error(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitFailedRetryable, status)
+}
+
+func TestXAResourceManager_BranchCommit_PreservesHeldConnectionOnError(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("commit-error-xid", 23)
+	commitErr := errors.New("temporary commit failure")
+	fakeResource := &fakeXAResource{commitErr: commitErr}
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-commit-error",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchCommit(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.ErrorIs(t, err, commitErr)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitFailedRetryable, status)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.commitXIDs)
+	held, ok := dbResource.Lookup(xaID.String())
+	require.True(t, ok)
+	assert.Same(t, heldConn, held)
+	assert.Equal(t, 0, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchCommit_IgnoresTargetCommitErrorAfterXACommit(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("commit-target-error-xid", 30)
+	targetErr := errors.New("target commit failed")
+	fakeResource := &fakeXAResource{}
+	targetConn := &closeTrackingConn{}
+	targetTx := &countingDriverTx{commitErr: targetErr}
+	dbResource := &DBResource{
+		resourceID:   "resource-commit-target-error",
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		tx:                  &Tx{target: targetTx},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchCommit(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, status)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Equal(t, 1, targetTx.commitCalls)
+	assert.Equal(t, 0, targetTx.rollbackCalls)
+	assert.Equal(t, 1, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchRollback_UsesMappedXidAndReleasesHeldConnection(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("rollback-xid", 22)
+	fakeResource := &fakeXAResource{}
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-rollback",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchRollback(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Equal(t, 1, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchRollback_PreservesHeldConnectionOnError(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("rollback-error-xid", 24)
+	rollbackErr := errors.New("temporary rollback failure")
+	fakeResource := &fakeXAResource{rollbackErr: rollbackErr}
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-rollback-error",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchRollback(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.ErrorIs(t, err, rollbackErr)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoRollbackFailedRetryable, status)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+	held, ok := dbResource.Lookup(xaID.String())
+	require.True(t, ok)
+	assert.Same(t, heldConn, held)
+	assert.Equal(t, 0, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchRollback_IgnoresTargetRollbackErrorAfterXARollback(t *testing.T) {
+	withBranchStatusCache(t)
+	xaID := XaIdBuild("rollback-target-error-xid", 34)
+	targetErr := errors.New("target rollback failed")
+	fakeResource := &fakeXAResource{}
+	targetConn := &closeTrackingConn{}
+	targetTx := &countingDriverTx{rollbackErr: targetErr}
+	dbResource := &DBResource{
+		resourceID:   "resource-rollback-target-error",
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+		},
+		tx:                  &Tx{target: targetTx},
+		xaBranchXid:         xaID,
+		xaResource:          fakeResource,
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		poolDiscarded:       true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	status, err := manager.BranchRollback(context.Background(), rm.BranchResource{
+		ResourceId: dbResource.resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Equal(t, 0, targetTx.commitCalls)
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	assert.Equal(t, 1, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_BranchRollback_CachesTerminalRollback(t *testing.T) {
+	withBranchStatusCache(t)
+	tests := []struct {
+		name        string
+		suffix      string
+		rollbackErr error
+	}{
+		{name: "rollback succeeds", suffix: "success"},
+		{
+			name:        "rollback already completed",
+			suffix:      "already",
+			rollbackErr: errors.New("already rollbacked"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withBranchStatusCache(t)
+
+			xaID := XaIdBuild("rollback-cache-"+tt.suffix, 35)
+			fakeResource := &fakeXAResource{rollbackErr: tt.rollbackErr}
+			targetConn := &closeTrackingConn{}
+			dbResource := &DBResource{
+				resourceID:   "resource-rollback-cache-" + tt.suffix,
+				dbType:       types.DBTypeMySQL,
+				shouldBeHeld: true,
+			}
+			heldConn := &XAConn{
+				Conn: &Conn{
+					targetConn: targetConn,
+					res:        dbResource,
+				},
+				xaBranchXid:         xaID,
+				xaResource:          fakeResource,
+				isConnKept:          true,
+				preparedForPhaseTwo: true,
+				poolDiscarded:       true,
+				shouldBeHeld:        true,
+			}
+			if tt.rollbackErr != nil {
+				heldConn.xaErrorClassifier = fakeXAErrorClassifier{alreadyRollbacked: tt.rollbackErr}
+			}
+			require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+			manager := &XAResourceManager{}
+			manager.resourceCache.Store(dbResource.resourceID, dbResource)
+			resource := rm.BranchResource{
+				ResourceId: dbResource.resourceID,
+				Xid:        xaID.GetGlobalXid(),
+				BranchId:   int64(xaID.GetBranchId()),
+			}
+
+			status, err := manager.BranchRollback(context.Background(), resource)
+			require.NoError(t, err)
+			assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
+
+			status, err = manager.BranchRollback(context.Background(), resource)
+			require.NoError(t, err)
+			assert.EqualValues(t, branch.BranchStatusPhasetwoRollbacked, status)
+			assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+			assert.Equal(t, 1, targetConn.closeCalls)
+		})
+	}
+}
+
+func TestXAResourceManager_BranchCommit_FailsWhenRollbackedStatusIsCached(t *testing.T) {
+	withBranchStatusCache(t)
+	withBranchStatusCache(t)
+
+	xaID := XaIdBuild("commit-after-rollback-xid", 37)
+	setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoRollbacked)
+
+	manager := &XAResourceManager{}
+	status, err := manager.BranchCommit(context.Background(), rm.BranchResource{
+		ResourceId: "unused-resource",
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+
+	require.Error(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitFailedUnretryable, status)
+	assert.Contains(t, err.Error(), "already rolled back")
+}
+
+func TestXAResourceManager_BranchRollback_FailsWhenCommittedStatusIsCached(t *testing.T) {
+	withBranchStatusCache(t)
+	withBranchStatusCache(t)
+
+	xaID := XaIdBuild("rollback-after-commit-xid", 38)
+	setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoCommitted)
+
+	manager := &XAResourceManager{}
+	status, err := manager.BranchRollback(context.Background(), rm.BranchResource{
+		ResourceId: "unused-resource",
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+
+	require.Error(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoRollbackFailedUnretryable, status)
+	assert.Contains(t, err.Error(), "already committed")
+}
+
+func TestXAResourceManager_CloseTimeoutXAConnections_RetainsHeldOraclePreparedConnection(t *testing.T) {
+	xaID := XaIdBuild("timeout-xid", 31)
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-timeout",
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+			txCtx: &types.TransactionContext{
+				XID: xaID.GetGlobalXid(),
+			},
+		},
+		xaBranchXid:         xaID,
+		prepareTime:         time.Now().Add(-2 * time.Second),
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{
+		config: XAConfig{TwoPhaseHoldTime: time.Second},
+	}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	manager.closeTimedOutPhaseTwoConnections(time.Now())
+
+	held, ok := dbResource.Lookup(xaID.String())
+	require.True(t, ok)
+	assert.Same(t, heldConn, held)
+	assert.Equal(t, 0, targetConn.closeCalls)
+}
+
+func TestXAResourceManager_CloseTimeoutXAConnections_StillSkipsHeldMySQLPreparedConnection(t *testing.T) {
+	xaID := XaIdBuild("timeout-mysql-xid", 33)
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-timeout-mysql",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: true,
+	}
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+			txCtx: &types.TransactionContext{
+				XID: xaID.GetGlobalXid(),
+			},
+		},
+		xaBranchXid:         xaID,
+		prepareTime:         time.Now().Add(-2 * time.Second),
+		isConnKept:          true,
+		preparedForPhaseTwo: true,
+		shouldBeHeld:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{
+		config: XAConfig{TwoPhaseHoldTime: time.Second},
+	}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	manager.closeTimedOutPhaseTwoConnections(time.Now())
+
+	held, ok := dbResource.Lookup(xaID.String())
+	require.True(t, ok)
+	assert.Same(t, heldConn, held)
+	assert.Equal(t, 0, targetConn.closeCalls)
+}
+
+func withBranchStatusCache(t *testing.T) {
+	t.Helper()
+
+	prevBranchStatusCache := branchStatusCache
+	branchStatusCache = gcache.New(1024).LRU().Expiration(time.Minute * 10).Build()
+	t.Cleanup(func() {
+		branchStatusCache = prevBranchStatusCache
+	})
+}
+
+func TestXAResourceManager_CloseTimeoutXAConnections_IgnoresUnpreparedHeldConnection(t *testing.T) {
+	xaID := XaIdBuild("active-xid", 32)
+	targetConn := &closeTrackingConn{}
+	dbResource := &DBResource{
+		resourceID:   "resource-active",
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+	heldConn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+			txCtx: &types.TransactionContext{
+				XID: xaID.GetGlobalXid(),
+			},
+		},
+		xaBranchXid:  xaID,
+		isConnKept:   true,
+		shouldBeHeld: true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), heldConn))
+
+	manager := &XAResourceManager{
+		config: XAConfig{TwoPhaseHoldTime: time.Second},
+	}
+	manager.resourceCache.Store(dbResource.resourceID, dbResource)
+
+	manager.closeTimedOutPhaseTwoConnections(time.Now().Add(time.Hour))
+
+	held, ok := dbResource.Lookup(xaID.String())
+	require.True(t, ok)
+	assert.Same(t, heldConn, held)
+	assert.Equal(t, 0, targetConn.closeCalls)
+}
+
+type invalidPhaseTwoPhysicalConn struct {
+	closeErrorDriverConn
+	invalid bool
+}
+
+func (connection *invalidPhaseTwoPhysicalConn) IsValid() bool {
+	return !connection.invalid
+}
+
+type invalidatingPhaseTwoResource struct {
+	phaseTwoTestXAResource
+	physical *invalidPhaseTwoPhysicalConn
+}
+
+func (resource *invalidatingPhaseTwoResource) Commit(ctx context.Context, xid string, onePhase bool) error {
+	resource.physical.invalid = true
+	return resource.phaseTwoTestXAResource.Commit(ctx, xid, onePhase)
+}
+
+func (resource *invalidatingPhaseTwoResource) Rollback(ctx context.Context, xid string) error {
+	resource.physical.invalid = true
+	return resource.phaseTwoTestXAResource.Rollback(ctx, xid)
+}
+
+func TestXAResourceManager_BrokenOwnerIsReleasedBeforeRetry(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		operation := "rollback"
+		if commit {
+			operation = "commit"
+		}
+		for _, invalidReported := range []bool{true, false} {
+			name := operation + "/ErrBadConn"
+			operationErr := error(driver.ErrBadConn)
+			if invalidReported {
+				name = operation + "/invalid validator"
+				operationErr = errors.New("connection closed during XA operation")
+			}
+			t.Run(name, func(t *testing.T) {
+				physical := &invalidPhaseTwoPhysicalConn{}
+				base := phaseTwoTestXAResource{commitErr: operationErr, rollbackErr: operationErr}
+				var resource interface {
+					xa.XAResource
+					xa.XAErrorClassifier
+				} = &base
+				if invalidReported {
+					resource = &invalidatingPhaseTwoResource{phaseTwoTestXAResource: base, physical: physical}
+				}
+				manager, branchResource, xaID := newPhaseTwoTestManager(t, resource)
+				cached, exists := manager.resourceCache.Load(branchResource.ResourceId)
+				require.True(t, exists)
+				databaseResource := cached.(*DBResource)
+				cachedOwner, exists := databaseResource.Lookup(xaID)
+				require.True(t, exists)
+				owner := cachedOwner.(*XAConn)
+				owner.targetConn = physical
+				callback := manager.BranchRollback
+				wantRetry := branch.BranchStatus(branch.BranchStatusPhasetwoRollbackFailedRetryable)
+				wantSuccess := branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked)
+				if commit {
+					callback = manager.BranchCommit
+					wantRetry = branch.BranchStatusPhasetwoCommitFailedRetryable
+					wantSuccess = branch.BranchStatusPhasetwoCommitted
+				}
+				status, err := callback(context.Background(), branchResource)
+				require.ErrorIs(t, err, operationErr)
+				assert.Equal(t, wantRetry, status)
+				assert.False(t, owner.IsValid())
+				assert.False(t, owner.isKept())
+				_, exists = databaseResource.Lookup(xaID)
+				assert.False(t, exists)
+				assert.Equal(t, int32(1), atomic.LoadInt32(&physical.closeCalls))
+				cachedStatus, err := branchStatus(xaID)
+				require.NoError(t, err)
+				assert.EqualValues(t, branch.BranchStatusUnknown, cachedStatus)
+				controller := gomock.NewController(t)
+				healthy := mock.NewMockTestDriverConn(controller)
+				command := "XA ROLLBACK '" + xaID + "'"
+				if commit {
+					command = "XA COMMIT '" + xaID + "'"
+				}
+				healthy.EXPECT().ExecContext(gomock.Any(), command, gomock.Any()).Return(driver.ResultNoRows, nil).Times(1)
+				healthy.EXPECT().Close().Return(nil).Times(1)
+				connector := mock.NewMockTestDriverConnector(controller)
+				connector.EXPECT().Connect(gomock.Any()).Return(healthy, nil).Times(1)
+				databaseResource.connector = connector
+				status, err = callback(context.Background(), branchResource)
+				require.NoError(t, err)
+				assert.Equal(t, wantSuccess, status)
+				assert.Equal(t, int32(1), atomic.LoadInt32(&physical.closeCalls))
+			})
 		}
 	}
 }

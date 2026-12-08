@@ -25,7 +25,8 @@ import (
 )
 
 type XATx struct {
-	tx *Tx
+	tx       *Tx
+	prepared bool
 }
 
 // Commit do commit action
@@ -39,7 +40,7 @@ func (tx *XATx) Commit() error {
 	return tx.commitOnXA()
 }
 
-// Rollback executes XA END(TMFAIL), XA ROLLBACK and reports to TC
+// Rollback executes XA END, XA ROLLBACK and reports to TC
 func (tx *XATx) Rollback() error {
 	originTx := tx.tx
 
@@ -56,8 +57,14 @@ func (tx *XATx) Rollback() error {
 
 	log.Infof("xa branch [%d/%s] executing XA rollback", branchID, xid)
 
-	if err := originTx.xaConn.Rollback(context.Background()); err != nil {
-		log.Errorf("xa branch [%d/%s] XA END(TMFAIL) + XA ROLLBACK failed: %v", branchID, xid, err)
+	var rollbackErr error
+	if conn, ok := originTx.xaConn.(*XAConn); ok {
+		rollbackErr = conn.rollbackRegisteredBranch(context.Background(), XaIdBuild(xid, branchID), tx.prepared)
+	} else {
+		rollbackErr = originTx.xaConn.Rollback(context.Background())
+	}
+	if err := rollbackErr; err != nil {
+		log.Errorf("xa branch [%d/%s] XA END + XA ROLLBACK failed: %v", branchID, xid, err)
 		if originTx.tranCtx.IsBranchRegistered() {
 			if reportErr := originTx.report(false); reportErr != nil {
 				log.Errorf("xa branch [%d/%s] failed to report rollback failure to TC: %v", branchID, xid, reportErr)
@@ -65,7 +72,7 @@ func (tx *XATx) Rollback() error {
 		}
 		return err
 	}
-	log.Infof("xa branch [%d/%s] XA END(TMFAIL) + XA ROLLBACK succeeded", branchID, xid)
+	log.Infof("xa branch [%d/%s] XA END + XA ROLLBACK succeeded", branchID, xid)
 
 	if originTx.tranCtx.IsBranchRegistered() {
 		if err := originTx.report(false); err != nil {
@@ -95,7 +102,13 @@ func (tx *XATx) commitOnXA() error {
 
 	log.Infof("xa branch [%d/%s] executing XA END + XA PREPARE", branchID, xid)
 
-	if err := originTx.xaConn.Commit(context.Background()); err != nil {
+	var prepareErr error
+	if conn, ok := originTx.xaConn.(*XAConn); ok {
+		prepareErr = conn.commitRegisteredBranch(context.Background(), XaIdBuild(xid, branchID))
+	} else {
+		prepareErr = originTx.xaConn.Commit(context.Background())
+	}
+	if err := prepareErr; err != nil {
 		log.Errorf("xa branch [%d/%s] XA END + XA PREPARE failed: %v", branchID, xid, err)
 		if originTx.tranCtx.IsBranchRegistered() {
 			if reportErr := originTx.report(false); reportErr != nil {
@@ -106,6 +119,7 @@ func (tx *XATx) commitOnXA() error {
 		return err
 	}
 
+	tx.prepared = true
 	log.Infof("xa branch [%d/%s] XA END + XA PREPARE succeeded", branchID, xid)
 
 	if originTx.tranCtx.IsBranchRegistered() {

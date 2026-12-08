@@ -30,13 +30,16 @@ Seata-go 是一款开源的分布式事务解决方案，提供高性能和简�
 - 支持全局事务中 autoCommit 语句的 XA 分支注册：每条 autoCommit 语句都作为一个完整的 XA 分支单独注册并 prepare（注意：N 条 autoCommit 语句会在 TC 侧产生 N 个分支）；带参数的语句（默认 go-sql-driver DSN 会返回 `driver.ErrSkip`）通过分支内 Prepare+Exec 回退执行，从而保证仍在分支内完成
 - 支持基于 pgx 驱动的 PostgreSQL XA
 - [[#1130](https://github.com/apache/incubator-seata-go/issues/1130)] 支持 AT 模式下 MySQL 多值 INSERT 的复合主键与混合主键场景
+- [[#1231](https://github.com/apache/incubator-seata-go/pull/1231)] 新增仅依赖标准库的 metrics 抽象、并发安全的 compact registry 和 no-op registry，为 seata-go 提供可选的指标采集能力
 
 ### bugfix：
 
 - [[#1147](https://github.com/apache/incubator-seata-go/issues/1147)] 修复 XA 失败路径中的状态、重试、幂等与连接持有权问题
+- [[#1198](https://github.com/apache/incubator-seata-go/issues/1198)] 每个 NamingServer 注册中心服务独立管理客户端生命周期；另保留公开 GetInstance 单例供直接调用方使用，并在 Close 后重建该单例
 - [[#1197](https://github.com/apache/incubator-seata-go/pull/1197)] 修复 XA 回滚失败后清理分支状态导致的 panic，丢弃回滚失败的连接，并在池连接启动新分支时重置回滚状态
 
 - [[#128](https://github.com/apache/incubator-seata-go/issues/128)] 修复 remoting session 重连后未重新注册缓存 RM 资源的问题
+- [[#1203](https://github.com/apache/incubator-seata-go/issues/1203)] 修复多 TC 集群中 TM、RM 注册请求可能被发送到其他 TC 的问题，改为通过刚重连的 Getty session 或 gRPC channel 发送
 - [[#1190](https://github.com/apache/incubator-seata-go/issues/1190)] 修复 UPDATE JOIN 后镜像查询，使用前镜像主键定位更新记录，并正确处理外连接中未匹配的目标表
 - [[#1207](https://github.com/apache/incubator-seata-go/pull/1207)] 修复同类型多数据源的元数据缓存覆盖问题，并保留 PostgreSQL 表身份中的 schema。
 - [[#1201](https://github.com/apache/incubator-seata-go/issues/1201)] TCC 二阶段方法返回 false 时报告可重试的分支失败状态
@@ -53,6 +56,7 @@ Seata-go 是一款开源的分布式事务解决方案，提供高性能和简�
 
 ### optimize：
 
+- 按编码后的帧长预分配 Getty 写入缓冲区，减少内存分配
 - [[#125](https://github.com/apache/incubator-seata-go/pull/125)] 优化resourceManagerApi和tccResource功能
 
 ### test:

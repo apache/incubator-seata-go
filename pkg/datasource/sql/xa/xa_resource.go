@@ -20,11 +20,15 @@ package xa
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 )
+
+// ErrXAReadOnly indicates prepare found a read-only branch that needs no phase-two work.
+var ErrXAReadOnly = errors.New("xa branch is read-only")
 
 const (
 	// TMEndRScan ends a recovery scan.
@@ -113,6 +117,16 @@ const (
 // classification is retryable so unknown errors retain the XA branch state.
 type XAPhaseTwoErrorClassifier interface {
 	ClassifyPhaseTwoError(operation PhaseTwoOperation, err error) PhaseTwoErrorClassification
+}
+
+// XACommitErrorClassifier optionally distinguishes idempotent commit success from other terminal outcomes.
+type XACommitErrorClassifier interface {
+	IsAlreadyCommitted(err error) bool
+}
+
+// XARollbackErrorClassifier optionally distinguishes idempotent rollback success from other terminal outcomes.
+type XARollbackErrorClassifier interface {
+	IsAlreadyRollbacked(err error) bool
 }
 
 // defaultErrorClassifier is a no-op classifier that never matches any error.

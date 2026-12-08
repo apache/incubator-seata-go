@@ -96,6 +96,7 @@ func (xaManager *XAResourceManager) closeTimedOutPhaseTwoConnections(now time.Ti
 		if !ok {
 			return true
 		}
+		source.scheduleCompensations()
 		source.GetKeeper().Range(func(key, value any) bool {
 			connectionXA, isConnectionXA := value.(*XAConn)
 			if !isConnectionXA {
@@ -167,15 +168,6 @@ func (xaManager *XAResourceManager) finishBranch(ctx context.Context, xaID XAXid
 	return connectionProxyXA, nil
 }
 
-// xaCommitPhaseTwo serializes the terminal-cache check with the phase-two
-// operation on the physical XA connection. The fast cache check in
-// BranchCommit avoids opening a connection for the common retry case, but it
-// cannot by itself prevent two callbacks that race before the first one has
-// published the terminal status from both reaching the resource. runPhaseTwo
-// rechecks the status after any in-flight phase-two operation on the same
-// connection has finished, so the second callback observes the status
-// published by the first one and remains idempotent. The XA COMMIT itself runs
-// outside keeperMu so keeper maintenance never waits on database I/O.
 func (c *XAConn) xaCommitPhaseTwo(ctx context.Context, xaXid XAXid, beforeRelease func()) (branch.BranchStatus, error) {
 	return c.runPhaseTwo(ctx, xaXid, true, xa.PhaseTwoCommit, beforeRelease)
 }
@@ -201,17 +193,7 @@ func (xaManager *XAResourceManager) BranchCommit(ctx context.Context, branchReso
 		}
 	}
 
-	connectionProxyXA, err := xaManager.finishBranch(ctx, xaID, branchResource)
-	if err != nil {
-		return branch.BranchStatusPhasetwoCommitFailedRetryable, err
-	}
-	if connectionProxyXA.phaseTwoOnly {
-		defer connectionProxyXA.Close()
-	}
-
-	phaseTwoStatus, err := connectionProxyXA.xaCommitPhaseTwo(ctx, xaID, func() {
-		setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoCommitted)
-	})
+	phaseTwoStatus, err := xaManager.executePhaseTwo(ctx, xaID, branchResource, xa.PhaseTwoCommit)
 	switch phaseTwoStatus {
 	case branch.BranchStatusPhasetwoCommitted:
 		return branch.BranchStatusPhasetwoCommitted, nil
@@ -231,6 +213,7 @@ func (xaManager *XAResourceManager) BranchCommit(ctx context.Context, branchReso
 		return branch.BranchStatusPhasetwoCommitFailedRetryable, err
 	}
 
+	setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoCommitted)
 	log.Infof("%s was committed", xaID.String())
 	return branch.BranchStatusPhasetwoCommitted, nil
 }
@@ -249,17 +232,7 @@ func (xaManager *XAResourceManager) BranchRollback(ctx context.Context, branchRe
 		}
 	}
 
-	connectionProxyXA, err := xaManager.finishBranch(ctx, xaID, branchResource)
-	if err != nil {
-		return branch.BranchStatusPhasetwoRollbackFailedRetryable, err
-	}
-	if connectionProxyXA.phaseTwoOnly {
-		defer connectionProxyXA.Close()
-	}
-
-	phaseTwoStatus, err := connectionProxyXA.xaRollbackPhaseTwo(ctx, xaID, func() {
-		setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoRollbacked)
-	})
+	phaseTwoStatus, err := xaManager.executePhaseTwo(ctx, xaID, branchResource, xa.PhaseTwoRollback)
 	switch phaseTwoStatus {
 	case branch.BranchStatusPhasetwoRollbacked:
 		return branch.BranchStatusPhasetwoRollbacked, nil
@@ -279,6 +252,7 @@ func (xaManager *XAResourceManager) BranchRollback(ctx context.Context, branchRe
 		return branch.BranchStatusPhasetwoRollbackFailedRetryable, err
 	}
 
+	setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoRollbacked)
 	log.Infof("%s was rollback", xaID.String())
 	return branch.BranchStatusPhasetwoRollbacked, nil
 }
@@ -296,6 +270,9 @@ func (xaManager *XAResourceManager) BranchReport(ctx context.Context, param rm.B
 }
 
 func branchStatus(xaBranchXid string) (branch.BranchStatus, error) {
+	if branchStatusCache == nil {
+		return branch.BranchStatusUnknown, nil
+	}
 	tmpBranchStatus, err := branchStatusCache.GetIFPresent(xaBranchXid)
 	if err != nil {
 		if errors.Is(err, gcache.KeyNotFoundError) {
@@ -312,5 +289,20 @@ func branchStatus(xaBranchXid string) (branch.BranchStatus, error) {
 }
 
 func setBranchStatus(xaBranchXid string, status branch.BranchStatus) {
+	if branchStatusCache == nil {
+		return
+	}
 	branchStatusCache.Set(xaBranchXid, status)
+}
+
+func (xaManager *XAResourceManager) executePhaseTwo(ctx context.Context, xid XAXid, resource rm.BranchResource, operation xa.PhaseTwoOperation) (branch.BranchStatus, error) {
+	value, ok := xaManager.resourceCache.Load(resource.ResourceId)
+	if !ok {
+		return branch.BranchStatusUnknown, fmt.Errorf("unknown resource for XA phase two: %s", resource.ResourceId)
+	}
+	db, ok := value.(*DBResource)
+	if !ok {
+		return branch.BranchStatusUnknown, fmt.Errorf("invalid resource for XA phase two: %s", resource.ResourceId)
+	}
+	return db.executePhaseTwo(ctx, xid, operation)
 }

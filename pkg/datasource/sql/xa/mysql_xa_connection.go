@@ -38,6 +38,12 @@ func init() {
 // mysqlXAResourceFactory creates MySQL-specific XA resources and error classifiers.
 type mysqlXAResourceFactory struct{}
 
+func UsesDefaultMySQLFactory() bool {
+	factory, _ := GetXAResourceFactory(types.DBTypeMySQL)
+	_, ok := factory.(*mysqlXAResourceFactory)
+	return ok
+}
+
 func (f *mysqlXAResourceFactory) CreateXAResource(conn driver.Conn) XAResource {
 	return &MysqlXAConn{Conn: conn}
 }
