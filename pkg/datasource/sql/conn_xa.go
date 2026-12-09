@@ -194,7 +194,7 @@ func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 
 	var tx driver.Tx
 	var err error
-	if c.dbType == types.DBTypeOracle {
+	if c.xaDBType() == types.DBTypeOracle {
 		tx, err = c.Conn.BeginTx(ctx, opts)
 		if err != nil {
 			c.restoreXABeginState(previousAutoCommit, previousTxCtx)
@@ -662,22 +662,37 @@ func (c *XAConn) Commit(ctx context.Context) error {
 	}
 
 	c.prepareTime = time.Now()
+	if c.xaDBType() == types.DBTypeOracle && !c.ShouldBeHeld() {
+		// Oracle DBMS_XA detaches the prepared branch from this session after
+		// XA_END + XA_PREPARE. End go-ora's local transaction wrapper now so
+		// the driver restores autoCommit=true and the physical connection can
+		// safely return to database/sql's pool while phase 2 runs on a fresh
+		// connection.
+		if err := c.finishTargetTx(false); err != nil {
+			log.Errorf("finish oracle target transaction after xa prepare failed, xid:%v, err:%v", c.xaBranchXid, err)
+			c.invalidate()
+		}
+	}
 	c.storeHeldConnectionCopy()
 
 	// Phase-1 is done: this session no longer has an in-flight XA branch. Clear
-	// only the session-active flag so a subsequent autoCommit statement on the
-	// same (possibly pooled/reused) connection can open a fresh branch instead of
-	// tripping the "xa branch is active" guard in BeginTx. The branch itself is
-	// still prepared and, when held, retrievable for phase-2 via xaBranchXid, so
-	// we must NOT call cleanXABranchContext here (that would reset prepareTime and
-	// drop xaBranchXid). Phase-2 XaCommit/XaRollback do not depend on xaActive.
+	// the session-active flag (and branch XID when the connection is not held)
+	// so a subsequent autoCommit statement on the same pooled connection can
+	// open a fresh branch instead of tripping the "xa branch is active" guard
+	// in BeginTx. When held, xaBranchXid and prepareTime remain intact so
+	// phase-2 XaCommit/XaRollback can locate the prepared session.
 	c.xaActive = false
+	if !c.isConnKept {
+		c.xaBranchXid = nil
+	}
 
 	return nil
 }
 
 func (c *XAConn) commitErrorHandle(ctx context.Context, cause error) error {
 	if err := c.XaRollback(ctx, c.xaBranchXid); err != nil {
+		c.invalidate()
+		c.releaseIfNecessary()
 		cause = errors.Join(cause,
 			fmt.Errorf("failed to rollback XA branch after commit-failure xid:%s, err:%w", c.txCtx.XID, err))
 	}
@@ -819,6 +834,7 @@ func (c *XAConn) finishTargetTx(commit bool) error {
 func (c *XAConn) finishCompletedTargetTx(commit bool) {
 	if err := c.finishTargetTx(commit); err != nil {
 		log.Errorf("finish target transaction after xa branch completed failed, xid:%v, err:%v", c.xaBranchXid, err)
+		c.invalidate()
 	}
 	c.releaseIfNecessary()
 }

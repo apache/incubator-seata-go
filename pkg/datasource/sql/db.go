@@ -130,7 +130,10 @@ func (db *DBResource) GetResourceGroupId() string {
 
 func (db *DBResource) init() {
 	if db.dbType == types.DBTypeOracle {
-		db.shouldBeHeld = true
+		// Oracle DBMS_XA allows phase-2 XA_COMMIT / XA_ROLLBACK on any fresh
+		// session after phase-1 XA_END + XA_PREPARE completes, so the phase-1
+		// physical connection does not need to be held across phases.
+		db.shouldBeHeld = false
 		return
 	}
 	if db.dbType != types.DBTypeMySQL && db.dbType != types.DBTypeMARIADB {
@@ -221,26 +224,25 @@ func (db *DBResource) ConnectionForXA(ctx context.Context, xaXid XAXid) (*XAConn
 		return connectionProxyXa, nil
 	}
 
-	// why here need a new connection?
-	// 1. because there maybe a rm cluster
-	// 2. the first phase select a rm1, and store the connection is the keeper
-	// 3. tc request the second phase. but the rm1 is shutdown, so the tc select another rm (like rm2)
-	// 4. so when the second phase request coming to rm2, rm2 must not store the connection.
-	// 5. the rm2 get the second phase do the two thing.
-	// 	  1. in mysql version >= 8.0.29, mysql support the xa transaction commit by another connection. so just commit
-	//    2. when the version < 8.0.29. so just make the transaction rollback
+	// Open a fresh physical connection for phase-2 commit/rollback when no
+	// connection is held in the keeper. This is the normal phase-2 path for
+	// engines that support detached phase-2 completion (Oracle DBMS_XA,
+	// PostgreSQL, MySQL >= 8.0.29), as well as cross-instance RM failover
+	// when the original RM is gone.
 	newDriverConn, err := db.connector.Connect(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get xa new connection failure, xid:%s, err:%v", xaXid.String(), err)
 	}
 	xaResource, err := xa.CreateXAResource(newDriverConn, db.dbType)
 	if err != nil {
+		_ = newDriverConn.Close()
 		return nil, fmt.Errorf("create xa resoruce err:%w", err)
 	}
 	xaConn := &XAConn{
 		Conn: &Conn{
 			targetConn: newDriverConn,
 			res:        db,
+			dbType:     db.dbType,
 		},
 		xaBranchXid:       XaIdBuild(xaXid.GetGlobalXid(), xaXid.GetBranchId()),
 		xaResource:        xaResource,
