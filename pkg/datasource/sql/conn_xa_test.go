@@ -513,6 +513,98 @@ func TestXAConn_BeginTx_CleansHeldConnectionOnXAStartFailure(t *testing.T) {
 	assert.Nil(t, conn.tx)
 }
 
+func TestXAConn_BeginTx_OracleRejectsOversizedXIDBeforeBranchRegister(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Times(0)
+	registerResourceManagerForTest(t, mockMgr)
+
+	targetTx := &countingDriverTx{}
+	resource, err := newResource(
+		withDBType(types.DBTypeOracle),
+		withResourceID("oracle-resource"),
+	)
+	require.NoError(t, err)
+
+	previousTxCtx := types.NewTxCtx()
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: &beginOnlyConn{tx: targetTx},
+			res:        resource,
+			txCtx:      previousTxCtx,
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	oversizedXID := strings.Repeat("x", xa.OracleXAMaxGlobalXIDLen+1)
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, oversizedXID)
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.Error(t, err)
+	require.Nil(t, tx)
+	assert.Contains(t, err.Error(), "exceeds 118 bytes")
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	assert.True(t, conn.GetAutoCommit())
+	assert.Same(t, previousTxCtx, conn.txCtx)
+	assert.Nil(t, conn.tx)
+}
+
+func TestXAConn_BeginTx_OracleAcceptsFullFormIPv6XID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const branchID = int64(8179390445094002690)
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(branchID, nil).Times(1)
+	registerResourceManagerForTest(t, mockMgr)
+
+	var execQueries []string
+	mockTarget := mock.NewMockTestDriverConn(ctrl)
+	mockTarget.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(&countingDriverTx{}, nil).Times(1)
+	mockTarget.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			execQueries = append(execQueries, query)
+			return driver.ResultNoRows, nil
+		},
+	).Times(1)
+
+	resource, err := newResource(
+		withDBType(types.DBTypeOracle),
+		withResourceID("oracle-ipv6-resource"),
+	)
+	require.NoError(t, err)
+
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: mockTarget,
+			res:        resource,
+			txCtx:      types.NewTxCtx(),
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	ipv6XID := "2001:0db8:0:0:0:0:0:1:8000:8179390445094002689"
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, ipv6XID)
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.Len(t, execQueries, 1)
+
+	wantOracleXID, err := xa.EncodeOracleXID(XaIdBuild(ipv6XID, uint64(branchID)).String())
+	require.NoError(t, err)
+	assert.Contains(t, execQueries[0], "HEXTORAW('"+wantOracleXID.GtridHex()+"')")
+	assert.Contains(t, execQueries[0], "HEXTORAW('"+wantOracleXID.BqualHex()+"')")
+}
+
 func TestXAConn_ResetSession_MovesHeldConnectionOutOfPool(t *testing.T) {
 	xaID := XaIdBuild("prepared-held-xid", 88)
 	replacementConn := &resetCloseTrackingConn{}

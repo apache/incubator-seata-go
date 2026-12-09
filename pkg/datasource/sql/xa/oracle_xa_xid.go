@@ -19,6 +19,7 @@ package xa
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strconv"
@@ -39,42 +40,77 @@ const (
 	// in bytes for the branch qualifier (RAW(64)).
 	OracleXAMaxBqualLen = 64
 
+	// Compact layout framing bytes:
+	//   gtrid = [0x01] || BE64(branchId) || globalXid[split:]   (up to 64 bytes: 9 header + 55 payload)
+	//   bqual = [0x01] || globalXid[:split]                     (up to 64 bytes: 1 header + 63 payload)
+	oracleXACompactVersion   byte = 0x01
+	oracleXACompactGtridHdr       = 1 + 8
+	oracleXACompactGtridData      = OracleXAMaxGtridLen - oracleXACompactGtridHdr // 55 bytes
+	oracleXACompactBqualHdr       = 1
+	oracleXACompactBqualData      = OracleXAMaxBqualLen - oracleXACompactBqualHdr // 63 bytes
+
+	// OracleXAMaxGlobalXIDLen is the maximum global XID byte length supported by
+	// lossless OracleXID encoding across gtrid and bqual (55 + 63 = 118 bytes),
+	// covering full-form IPv6 coordinator XIDs with any 64-bit branch ID.
+	OracleXAMaxGlobalXIDLen = oracleXACompactGtridData + oracleXACompactBqualData
+
 	oracleXABranchSeparator = "-"
 )
 
-// OracleXID defines the lossless mapping between a seata-go XA branch XID
-// ("<globalXid>-<branchId>") and an Oracle DBMS_XA_XID(formatid, gtrid, bqual):
-//
-//   - FormatID: OracleXAFormatID (0x53474F / 5457743)
-//   - GlobalTransactionID (gtrid): raw UTF-8 bytes of "<globalXid>-<branchId>", 1..64 bytes
-//   - BranchQualifier (bqual): raw UTF-8 bytes of "-<branchId>", 1..64 bytes
+// OracleXID defines the canonical, lossless mapping between a seata-go XA branch
+// XID ("<globalXid>-<branchId>") and an Oracle DBMS_XA_XID(formatid, gtrid, bqual)
+// with FormatID = OracleXAFormatID (0x53474F / 5457743).
 //
 // Oracle PL/SQL DBMS_XA.XA_START does not accept OCI/JDBC's ORATRANSLOOSE flag
 // (passing 65536 fails with XAER_INVAL/-5). Branches that share the same gtrid
 // under DBMS_XA are tightly coupled by Oracle: once the first branch prepares,
 // starting a second branch for the same global transaction fails with ORA-02079
-// (XAER_PROTO/-6), and concurrent branches collapse on prepare. Putting the full
-// branch XID ("<globalXid>-<branchId>") in gtrid gives each seata-go branch an
-// independent loosely coupled Oracle XA transaction while keeping the full Seata
-// branch identity directly readable in Oracle views via
-// UTL_RAW.CAST_TO_VARCHAR2(GLOBALID).
+// (XAER_PROTO/-6), and concurrent branches collapse on prepare. Oracle
+// DBMS_XA_XID also rejects an empty/NULL bqual (XAER_INVAL/-5).
 //
-// Oracle DBMS_XA_XID also rejects an empty/NULL bqual (XAER_INVAL/-5). Retaining
-// "-<branchId>" in bqual satisfies the non-empty requirement, matches seata-go's
-// framework-wide XABranchXid qualifier encoding, and allows DecodeOracleXID to
-// cross-check gtrid against bqual during recovery or tracing.
+// To preserve independent per-branch gtrid isolation while supporting long
+// full-form IPv6 coordinator XIDs without truncation, two mutually exclusive
+// lossless layouts are used (distinguished by bqual[0]):
 //
-// Length constraint: len(globalXid) + 1 + len(branchIdDigits) <= 64 bytes.
-// Standard IPv4 Seata XIDs (at most 41 bytes) plus a 64-bit branch ID (at most
-// 20 bytes including '-') fit within 61 bytes; longer branch XIDs are rejected
-// explicitly without truncation.
+//  1. Direct layout (when len("<globalXid>-<branchId>") <= 64, e.g. all IPv4 XIDs):
+//     - gtrid: raw UTF-8 bytes of "<globalXid>-<branchId>" (1..64 bytes)
+//     - bqual: raw UTF-8 bytes of "-<branchId>" (starts with '-', 2..21 bytes)
+//     This keeps standard branch XIDs directly readable via
+//     UTL_RAW.CAST_TO_VARCHAR2(GLOBALID) in Oracle views.
+//
+//  2. Compact split layout (when len("<globalXid>-<branchId>") > 64 and
+//     len(globalXid) <= OracleXAMaxGlobalXIDLen = 118, e.g. full-form IPv6 XIDs):
+//     - split = max(0, len(globalXid) - 55)
+//     - gtrid: [0x01] || big-endian uint64(branchId) || globalXid[split:] (10..64 bytes)
+//     - bqual: [0x01] || globalXid[:split] (1..64 bytes, always non-empty)
+//     Keeping the 8-byte branch ID and the trailing bytes of globalXid (port +
+//     snowflake transaction ID) in gtrid guarantees distinct gtrids per branch and
+//     per global transaction, while splitting any leading IPv6 prefix into bqual.
+//     Because bqual[0] is 0x01 (never '-'), DecodeOracleXID distinguishes both
+//     layouts unambiguously and validates canonical round-trip encoding.
 type OracleXID struct {
 	FormatID            int
 	GlobalTransactionID []byte
 	BranchQualifier     []byte
 
+	branchXID string
 	globalXID string
 	branchID  uint64
+}
+
+// ValidateOracleGlobalXID checks whether a Seata global transaction XID can be
+// losslessly encoded into an Oracle DBMS_XA_XID for any positive 64-bit branch ID.
+// Callers should invoke this before registering a branch with the TC so invalid
+// or oversized XIDs fail fast without leaving an unreported branch registration.
+func ValidateOracleGlobalXID(globalXID string) error {
+	if globalXID == "" {
+		return fmt.Errorf("invalid oracle xa global xid: empty")
+	}
+	if len(globalXID) > OracleXAMaxGlobalXIDLen {
+		return fmt.Errorf("oracle xa global xid length %d exceeds %d bytes for xid %q",
+			len(globalXID), OracleXAMaxGlobalXIDLen, globalXID)
+	}
+	return nil
 }
 
 // EncodeOracleXID maps a canonical seata-go XA branch XID ("<globalXid>-<branchId>")
@@ -84,22 +120,40 @@ func EncodeOracleXID(branchXID string) (*OracleXID, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateOracleGlobalXID(globalXID); err != nil {
+		return nil, fmt.Errorf("%w (branch xid %q)", err, branchXID)
+	}
 
-	gtrid := []byte(branchXID)
-	bqual := []byte(bqualStr)
-	if len(gtrid) > OracleXAMaxGtridLen {
-		return nil, fmt.Errorf("oracle xa gtrid length %d exceeds %d bytes for branch xid %q",
-			len(gtrid), OracleXAMaxGtridLen, branchXID)
+	if len(branchXID) <= OracleXAMaxGtridLen {
+		return &OracleXID{
+			FormatID:            OracleXAFormatID,
+			GlobalTransactionID: []byte(branchXID),
+			BranchQualifier:     []byte(bqualStr),
+			branchXID:           branchXID,
+			globalXID:           globalXID,
+			branchID:            branchID,
+		}, nil
 	}
-	if len(bqual) > OracleXAMaxBqualLen {
-		return nil, fmt.Errorf("oracle xa bqual length %d exceeds %d bytes for branch xid %q",
-			len(bqual), OracleXAMaxBqualLen, branchXID)
+
+	split := len(globalXID) - oracleXACompactGtridData
+	if split < 0 {
+		split = 0
 	}
+
+	gtrid := make([]byte, oracleXACompactGtridHdr+len(globalXID)-split)
+	gtrid[0] = oracleXACompactVersion
+	binary.BigEndian.PutUint64(gtrid[1:oracleXACompactGtridHdr], branchID)
+	copy(gtrid[oracleXACompactGtridHdr:], globalXID[split:])
+
+	bqual := make([]byte, oracleXACompactBqualHdr+split)
+	bqual[0] = oracleXACompactVersion
+	copy(bqual[oracleXACompactBqualHdr:], globalXID[:split])
 
 	return &OracleXID{
 		FormatID:            OracleXAFormatID,
 		GlobalTransactionID: gtrid,
 		BranchQualifier:     bqual,
+		branchXID:           branchXID,
 		globalXID:           globalXID,
 		branchID:            branchID,
 	}, nil
@@ -107,9 +161,9 @@ func EncodeOracleXID(branchXID string) (*OracleXID, error) {
 
 // DecodeOracleXID reverses an Oracle DBMS_XA_XID tuple (as exposed by
 // V$GLOBAL_TRANSACTION or DBA_PENDING_TRANSACTIONS) back into an OracleXID.
-// It rejects foreign format IDs, out-of-range lengths, and inconsistent
-// gtrid/bqual pairs so callers (such as recovery) never claim non-seata-go
-// branches.
+// It rejects foreign format IDs, out-of-range lengths, non-canonical encodings,
+// and inconsistent gtrid/bqual pairs so callers (such as recovery) never claim
+// non-seata-go branches.
 func DecodeOracleXID(formatID int, gtrid, bqual []byte) (*OracleXID, error) {
 	if formatID != OracleXAFormatID {
 		return nil, fmt.Errorf("unexpected oracle xa format id: %d (want %d)", formatID, OracleXAFormatID)
@@ -121,14 +175,37 @@ func DecodeOracleXID(formatID int, gtrid, bqual []byte) (*OracleXID, error) {
 		return nil, fmt.Errorf("invalid oracle xa bqual length: %d", len(bqual))
 	}
 
-	encoded, err := EncodeOracleXID(string(gtrid))
-	if err != nil {
-		return nil, err
+	switch bqual[0] {
+	case oracleXABranchSeparator[0]:
+		encoded, err := EncodeOracleXID(string(gtrid))
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(encoded.GlobalTransactionID, gtrid) || !bytes.Equal(encoded.BranchQualifier, bqual) {
+			return nil, fmt.Errorf("oracle xa bqual %q does not match gtrid %q", string(bqual), string(gtrid))
+		}
+		return encoded, nil
+	case oracleXACompactVersion:
+		if len(gtrid) <= oracleXACompactGtridHdr || gtrid[0] != oracleXACompactVersion {
+			return nil, fmt.Errorf("invalid compact oracle xa gtrid encoding")
+		}
+		branchID := binary.BigEndian.Uint64(gtrid[1:oracleXACompactGtridHdr])
+		if branchID == 0 {
+			return nil, fmt.Errorf("invalid compact oracle xa branch id: 0")
+		}
+		globalXID := string(bqual[oracleXACompactBqualHdr:]) + string(gtrid[oracleXACompactGtridHdr:])
+		branchXID := globalXID + oracleXABranchSeparator + strconv.FormatUint(branchID, 10)
+		encoded, err := EncodeOracleXID(branchXID)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(encoded.GlobalTransactionID, gtrid) || !bytes.Equal(encoded.BranchQualifier, bqual) {
+			return nil, fmt.Errorf("non-canonical compact oracle xa xid for branch %q", branchXID)
+		}
+		return encoded, nil
+	default:
+		return nil, fmt.Errorf("unsupported oracle xa bqual prefix: 0x%02X", bqual[0])
 	}
-	if !bytes.Equal(encoded.BranchQualifier, bqual) {
-		return nil, fmt.Errorf("oracle xa bqual %q does not match gtrid %q", string(bqual), string(gtrid))
-	}
-	return encoded, nil
 }
 
 // DecodeOracleXIDHex decodes uppercase or lowercase hex RAW strings (as returned
@@ -157,7 +234,7 @@ func (x *OracleXID) BranchID() uint64 {
 
 // BranchXID returns the canonical seata-go branch XID ("<globalXid>-<branchId>").
 func (x *OracleXID) BranchXID() string {
-	return string(x.GlobalTransactionID)
+	return x.branchXID
 }
 
 // GtridHex returns the uppercase hex representation matching Oracle's RAWTOHEX(GLOBALID).

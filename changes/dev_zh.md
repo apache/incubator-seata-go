@@ -29,7 +29,7 @@ Seata-go 是一款开源的分布式事务解决方案，提供高性能和简�
 - [[#123](https://github.com/apache/incubator-seata-go/pull/123)] 添加二阶段事务接口，以及dubbo集成
 - 支持全局事务中 autoCommit 语句的 XA 分支注册：每条 autoCommit 语句都作为一个完整的 XA 分支单独注册并 prepare（注意：N 条 autoCommit 语句会在 TC 侧产生 N 个分支）；带参数的语句（默认 go-sql-driver DSN 会返回 `driver.ErrSkip`）通过分支内 Prepare+Exec 回退执行，从而保证仍在分支内完成
 - 支持基于 pgx 驱动的 PostgreSQL XA
-- [[#1116](https://github.com/apache/incubator-seata-go/issues/1116)] 明确 Oracle XA 分支 XID 无损编解码与追踪规范（`formatID=0x53474F`，分支独立 `gtrid="<globalXid>-<branchId>"`、`bqual="-<branchId>"` 及 64 字节上限校验），并在一阶段 `XA_PREPARE` 完成后释放原连接回池，二阶段提交/回滚允许在新连接上执行
+- [[#1116](https://github.com/apache/incubator-seata-go/issues/1116)] 明确 Oracle XA 分支 XID 无损编解码与追踪规范（`formatID=0x53474F`，<=64 字节采用直写布局、完整 IPv6 等长 XID 采用跨 `gtrid`/`bqual` 紧凑分段布局，支持最长 118 字节全局 XID 并在分支注册前预校验），并在一阶段 `XA_PREPARE` 完成后释放原连接回池，二阶段提交/回滚允许在新连接上执行
 - [[#1130](https://github.com/apache/incubator-seata-go/issues/1130)] 支持 AT 模式下 MySQL 多值 INSERT 的复合主键与混合主键场景
 - [[#1231](https://github.com/apache/incubator-seata-go/pull/1231)] 新增仅依赖标准库的 metrics 抽象、并发安全的 compact registry 和 no-op registry，为 seata-go 提供可选的指标采集能力
 

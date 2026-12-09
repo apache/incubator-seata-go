@@ -189,11 +189,33 @@ func TestOracleXAConn_FlagsAndValidation(t *testing.T) {
 	t.Run("xid part too long", func(t *testing.T) {
 		conn := &recordingOracleXAConn{}
 		c := NewOracleXaConn(conn)
-		globalXid := strings.Repeat("g", OracleXAMaxGtridLen-1)
+		globalXid := strings.Repeat("g", OracleXAMaxGlobalXIDLen+1)
 		err := c.Start(context.Background(), globalXid+"-1", TMNoFlags)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "oracle xa gtrid length 65 exceeds 64 bytes")
+		assert.Contains(t, err.Error(), "oracle xa global xid length 119 exceeds 118 bytes")
 		assert.Empty(t, conn.execQueries)
+	})
+
+	t.Run("full-form IPv6 xid succeeds through compact encoding", func(t *testing.T) {
+		conn := &recordingOracleXAConn{}
+		c := NewOracleXaConn(conn)
+		ipv6BranchXID := "2000:0000:0000:0000:0001:2345:6789:abcd:65535:9223372036854775807-9223372036854775806"
+		wantXID, err := EncodeOracleXID(ipv6BranchXID)
+		require.NoError(t, err)
+		wantExpr := "DBMS_XA_XID(" + strconv.Itoa(OracleXAFormatID) +
+			", HEXTORAW('" + wantXID.GtridHex() + "'), HEXTORAW('" + wantXID.BqualHex() + "'))"
+
+		require.NoError(t, c.Start(context.Background(), ipv6BranchXID, TMNoFlags))
+		require.NoError(t, c.End(context.Background(), ipv6BranchXID, TMSuccess))
+		require.NoError(t, c.XAPrepare(context.Background(), ipv6BranchXID))
+		require.NoError(t, c.Commit(context.Background(), ipv6BranchXID, false))
+
+		require.Len(t, conn.execQueries, 3)
+		for _, q := range conn.execQueries {
+			assert.Contains(t, q, wantExpr)
+		}
+		require.Len(t, conn.queryQueries, 1)
+		assert.Contains(t, conn.queryQueries[0], wantExpr)
 	})
 }
 

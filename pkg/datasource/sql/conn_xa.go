@@ -231,6 +231,13 @@ func (c *XAConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 
 	baseTx.xaConn = c
 
+	if c.xaDBType() == types.DBTypeOracle {
+		if err := xa.ValidateOracleGlobalXID(c.txCtx.XID); err != nil {
+			err = fmt.Errorf("invalid oracle xa xid %s, err:%w", c.txCtx.XID, err)
+			return nil, c.cleanXABeginFailure(tx, err, previousAutoCommit, previousTxCtx)
+		}
+	}
+
 	c.branchRegisterTime = time.Now()
 	if err := baseTx.register(c.txCtx); err != nil {
 		err = fmt.Errorf("failed to register xa branch %s, err:%w", c.txCtx.XID, err)

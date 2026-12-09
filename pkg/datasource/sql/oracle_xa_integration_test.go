@@ -496,3 +496,108 @@ func TestOracleXAIntegration_MultipleBranchesInSameGlobalTxAndDictionaryTracing(
 	require.Equal(t, 1, count1)
 	require.Equal(t, 0, count2)
 }
+
+func TestOracleXAIntegration_FullFormIPv6XIDMultipleBranches(t *testing.T) {
+	dsn := os.Getenv("ORACLE_XA_DSN")
+	if dsn == "" {
+		t.Skip("set ORACLE_XA_DSN to run Oracle XA integration test")
+	}
+
+	ctx := context.Background()
+	manager := &oracleXAIntegrationManager{nextID: 8179390445094002689}
+	setupOracleXAIntegrationState(t, manager)
+
+	directDB, err := sql.Open("oracle", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = directDB.Close()
+	})
+	require.NoError(t, directDB.PingContext(ctx))
+	tableName := fmt.Sprintf("SXAIPV6_%d", time.Now().UnixNano()%1_000_000_000)
+	t.Cleanup(func() {
+		_, _ = directDB.ExecContext(context.Background(), "DROP TABLE "+tableName+" PURGE")
+	})
+	_, err = directDB.ExecContext(ctx, "CREATE TABLE "+tableName+" (id NUMBER PRIMARY KEY, val VARCHAR2(32))")
+	require.NoError(t, err)
+
+	db, err := sql.Open(SeataXAOracleDriver, dsn)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	require.NoError(t, db.PingContext(ctx))
+
+	// 65-byte full-form IPv6 global XID + 19-digit branch ID (85-byte branch XID -> compact layout).
+	globalXID := fmt.Sprintf("2000:0000:0000:0000:0001:2345:6789:abcd:65535:9223372036%09d",
+		time.Now().UnixNano()%1_000_000_000)
+	globalCtx := tm.InitSeataContext(context.Background())
+	tm.SetXID(globalCtx, globalXID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (10, 'ipv6-commit')")
+	require.NoError(t, err)
+	branch1ID := uint64(manager.lastID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (20, 'ipv6-rollback')")
+	require.NoError(t, err)
+	branch2ID := uint64(manager.lastID)
+
+	xaID1 := XaIdBuild(globalXID, branch1ID)
+	xaID2 := XaIdBuild(globalXID, branch2ID)
+	require.Greater(t, len(xaID1.String()), xa.OracleXAMaxGtridLen)
+
+	for _, xaID := range []*XABranchXid{xaID1, xaID2} {
+		oracleXID, err := xa.EncodeOracleXID(xaID.String())
+		require.NoError(t, err)
+
+		var formatID int
+		var gtridHex, bqualHex string
+		err = directDB.QueryRowContext(ctx,
+			"SELECT FORMATID, RAWTOHEX(GLOBALID), RAWTOHEX(BRANCHID) FROM DBA_PENDING_TRANSACTIONS "+
+				"WHERE FORMATID = :1 AND GLOBALID = HEXTORAW(:2) AND BRANCHID = HEXTORAW(:3)",
+			oracleXID.FormatID, oracleXID.GtridHex(), oracleXID.BqualHex(),
+		).Scan(&formatID, &gtridHex, &bqualHex)
+		require.NoError(t, err)
+
+		decoded, err := xa.DecodeOracleXIDHex(formatID, gtridHex, bqualHex)
+		require.NoError(t, err)
+		require.Equal(t, xaID.String(), decoded.BranchXID())
+		require.Equal(t, xaID.GetGlobalXid(), decoded.GlobalXID())
+		require.Equal(t, xaID.GetBranchId(), decoded.BranchID())
+	}
+
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
+	require.True(t, ok)
+	resource := resourceAny.(*DBResource)
+
+	require.NoError(t, db.Close())
+
+	xaManager := &XAResourceManager{}
+	xaManager.resourceCache.Store(resourceID, resource)
+
+	status, err := xaManager.BranchCommit(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID1.GetGlobalXid(),
+		BranchId:   int64(xaID1.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
+
+	status, err = xaManager.BranchRollback(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID2.GetGlobalXid(),
+		BranchId:   int64(xaID2.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked), status)
+
+	var count1, count2 int
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10 AND val = 'ipv6-commit'").Scan(&count1))
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 20").Scan(&count2))
+	require.Equal(t, 1, count1)
+	require.Equal(t, 0, count2)
+}
