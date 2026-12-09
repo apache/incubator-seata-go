@@ -23,7 +23,6 @@ import (
 	"time"
 
 	getty "github.com/apache/dubbo-getty"
-	gxtime "github.com/dubbogo/gost/time"
 	"go.uber.org/atomic"
 
 	"seata.apache.org/seata-go/v2/pkg/protocol/codec"
