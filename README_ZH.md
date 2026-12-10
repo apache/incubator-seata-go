@@ -120,6 +120,8 @@ go get seata.apache.org/seata-go/v2@latest
 较新的 tag 或预发布条目不代表最新稳定版本。
 发布候选版本（RC）仅用于开发者测试及投票，并非已批准的 Apache 正式版本。
 
+[查看尚未发布的中英文变更记录](https://github.com/apache/incubator-seata-go/issues?q=is%3Aissue+is%3Aopen+author%3Aapp%2Fgithub-actions+in%3Atitle+%22Unreleased+changelog%22)
+
 ## 文档
 
 [快速开始](./docs/quickstart_zh.md)
