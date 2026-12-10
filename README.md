@@ -24,7 +24,7 @@
 
 ## What is Seata-go?
 
-Apache Seata(incubating) is a very mature distributed transaction framework, and is the de facto standard platform for distributed transaction technology in the Java field. Seata-go is the implementation version of go language in Seata multilingual ecosystem, which realizes the interoperability between Java and Go, so that Go developers can also use seata-go to realize distributed transactions. Please visit the [official website of Seata](https://seata.apache.org/) to view the quick start and documentation.
+Seata-go is the Go implementation of [Apache Seata (incubating)](https://seata.apache.org/). Go and Java services can participate in the same distributed transaction. See the [incubation disclaimer](DISCLAIMER).
 
 The principle of seata-go is consistent with that of Seata-java, which is composed of TM, RM and TC. The functions of TC are reused in Java, and the functions of TM and RM have been connected with Seata-java.
 ### Distributed Transaction Problem in Microservices
@@ -109,12 +109,14 @@ go get seata.apache.org/seata-go/v2@latest
 if you want to know how to use and integrate seata-go, please refer to [apache/seata-go-samples](https://github.com/apache/incubator-seata-go-samples)
 
 ## How to find the latest version
-Visit Seata-Go's GitHub Releases page
+Use the [official Seata Go download page](https://seata.apache.org/download/seata-go/)
+to find approved releases, signed source archives, checksums, and verification instructions.
+The [GitHub Releases page](https://github.com/apache/incubator-seata-go/releases)
+also contains release notes and may include release candidates.
+A newer tag or a pre-release entry does not identify the latest stable release.
+Release candidates (RCs) are for developer testing and voting, not approved Apache releases.
 
-Open:
-https://github.com/apache/incubator-seata-go/releases
-
-The latest tag / release is the latest stable version.
+[Unreleased changelog in English and Chinese](https://github.com/apache/incubator-seata-go/issues?q=is%3Aissue+is%3Aopen+author%3Aapp%2Fgithub-actions+in%3Atitle+%22Unreleased+changelog%22)
 
 
 ## Documentation

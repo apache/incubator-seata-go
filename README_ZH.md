@@ -28,7 +28,7 @@
 ## 什么是 Seata-go？
 
 
-Apache Seata（incubating）是一个非常成熟的分布式事务框架，是 Java 领域事实上的标准分布式事务平台。Seata-go 是其在多语言生态中 Go 语言的实现版本，实现了 Java 与 Go 之间的互操作，使得 Go 开发者也可以使用 seata-go 实现分布式事务。请访问 [Seata 官网](https://seata.apache.org/) 获取快速入门和文档。
+Seata-go 是 [Apache Seata (incubating)](https://seata.apache.org/) 的 Go 实现，支持 Go 服务与 Java 服务参与同一个分布式事务。项目正在 Apache 软件基金会孵化，详见[孵化声明](DISCLAIMER)。
 
 Seata-go 的原理与 Seata-java 一致，由 TM、RM 和 TC 三部分组成。其中 TC 功能复用 Java 的实现，而 TM 和 RM 则已与 Seata-java 对接。
 
@@ -113,11 +113,15 @@ go get seata.apache.org/seata-go/v2@latest
 
 如果你想了解如何使用和集成 seata-go，请参考 [apache/seata-go-samples](https://github.com/apache/incubator-seata-go-samples)
 ## 如何查找最新版本
-访问 Seata-Go 的 GitHub Releases 页面
+请通过 [Seata Go 官方下载页面](https://seata.apache.org/download/seata-go/)
+查找已批准的正式版本、签名源码包、校验和及验证说明。
+[GitHub Releases 页面](https://github.com/apache/incubator-seata-go/releases)
+同时提供版本说明，也可能包含发布候选版本。
+较新的 tag 或预发布条目不代表最新稳定版本。
+发布候选版本（RC）仅用于开发者测试及投票，并非已批准的 Apache 正式版本。
 
-打开：https://github.com/apache/incubator-seata-go/releases
+[查看尚未发布的中英文变更记录](https://github.com/apache/incubator-seata-go/issues?q=is%3Aissue+is%3Aopen+author%3Aapp%2Fgithub-actions+in%3Atitle+%22Unreleased+changelog%22)
 
-最新的 tag / release 就是目前的最新稳定版本。
 ## 文档
 
 [快速开始](./docs/quickstart_zh.md)
