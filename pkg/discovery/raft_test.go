@@ -590,6 +590,36 @@ func TestRefreshAliveLookup(t *testing.T) {
 	assert.Contains(t, err.Error(), "cluster not found")
 }
 
+func TestRaftWatchAuthorization(t *testing.T) {
+	for _, token := range []string{"", "mock-jwt-token"} {
+		name := "without token"
+		if token != "" {
+			name = "with token"
+		}
+		t.Run(name, func(t *testing.T) {
+			var requests int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/metadata/v1/watch", r.URL.Path)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, token, r.Header.Get("Authorization"))
+				atomic.AddInt32(&requests, 1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			service := NewRaftRegistryService(newTestServiceConfig(), newTestRegistryConfig(server.Listener.Addr().String()))
+			defer service.Close()
+			service.jwtToken = token
+			service.tokenTimestamp = time.Now().UnixMilli()
+			service.initAddresses.Store("default", []*ServiceInstance{newTestServiceInstance(t, server.Listener.Addr().String())})
+
+			refresh, err := service.watch()
+			require.NoError(t, err)
+			require.True(t, refresh)
+			require.EqualValues(t, 1, atomic.LoadInt32(&requests))
+		})
+	}
+}
+
 func TestTypeAssertionSafety(t *testing.T) {
 	service := &RaftRegistryService{
 		aliveNodes:    sync.Map{},
