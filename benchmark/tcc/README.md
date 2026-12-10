@@ -74,13 +74,24 @@ for 30 seconds:
 mkdir -p results
 go test -run '^TestTCCLoad$' -count=1 -v -timeout 5m ./benchmark/tcc -args \
   -tcc.load -tcc.concurrency=4 -tcc.gomaxprocs=4 \
-  -tcc.warmup=10s -tcc.duration=30s -tcc.output=results/tcc-c4-g4-r1.json
+  -tcc.warmup=10s -tcc.duration=30s -tcc.output="$PWD/results/tcc-c4-g4-r1.json"
 ```
 
 The output directory must exist. Use a different output path for each run;
-existing files are never overwritten. `-tcc.payload-bytes` adds an ASCII payload
-(default 0), excluding protocol overhead. `-tcc.config` can override the config
-path, and `-tcc.log` sets the SDK log path.
+existing files are never overwritten. The absolute path writes results under
+the repository root even though Go runs the test from the package directory.
+`-tcc.config` can override the config path, and `-tcc.log` sets the SDK log path.
+
+`-tcc.payload-bytes` adds an ASCII payload (default 0). The default Getty frame
+limit is 100 KiB. When the encoded message would exceed that limit, increase
+`seata.remoting.session.max-msg-len` on the client. Check the server's frame and
+branch application-data limits too. Allow room for transaction metadata and
+protocol overhead.
+
+You can record the server version, storage mode, JVM heap configuration, and
+client/server placement in the JSON with `SEATA_SERVER_VERSION`,
+`SEATA_SERVER_STORE_MODE`, `SEATA_SERVER_HEAP`, and `SEATA_BENCH_TOPOLOGY`,
+respectively. Unset values are recorded as `unknown`.
 
 For standard Go benchmark output and allocation metrics:
 
@@ -99,8 +110,9 @@ go test -run '^$' -bench '^BenchmarkTCC$' -benchtime=10s -count=3 \
   width. Concurrent Go benchmark `ns/op` is elapsed time per operation, not
   individual transaction latency.
 - JSON includes settings, source/runtime metadata, callback and error counts,
-  latency histograms, and resource samples. Linux cgroup v2 figures cover the
-  client's cgroup; process RSS covers only the client. Sampling is every 500 ms.
+  latency histograms, and resource samples. Linux cgroup v2 figures include all
+  processes in the client's cgroup and its descendants. Process RSS covers only
+  the client. Sampling is every 500 ms.
   Unavailable memory/RSS reads are 0; unavailable CPU usage is null.
 - Keep Go, Server, configuration, and resource limits fixed when comparing runs.
   Preserve all repetitions; collect CPU profiles separately from throughput runs.

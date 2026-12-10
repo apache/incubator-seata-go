@@ -55,22 +55,34 @@ var (
 	}
 )
 
-func validateLoadFlags() error {
+func validateWorkloadFlags() error {
 	if *concurrencyFlag < 1 || *concurrencyFlag > 256 {
 		return fmt.Errorf("tcc.concurrency must be between 1 and 256")
 	}
-	if *gomaxprocsFlag < 1 || *gomaxprocsFlag > 256 {
-		return fmt.Errorf("tcc.gomaxprocs must be between 1 and 256")
-	}
-	if *warmupFlag < 0 || *durationFlag <= 0 {
-		return fmt.Errorf("warmup must be nonnegative and duration must be positive")
+	if *gomaxprocsFlag < 1 {
+		return fmt.Errorf("tcc.gomaxprocs must be positive")
 	}
 	if *payloadFlag < 0 || *payloadFlag > 1<<20 {
 		return fmt.Errorf("payload-bytes must be between 0 and 1048576")
 	}
+	return nil
+}
+
+func validateLoadFlags() error {
+	if err := validateWorkloadFlags(); err != nil {
+		return err
+	}
+	if *warmupFlag < 0 || *durationFlag <= 0 {
+		return fmt.Errorf("warmup must be nonnegative and duration must be positive")
+	}
 	if *outputFlag != "" {
 		if info, err := os.Stat(filepath.Dir(*outputFlag)); err != nil || !info.IsDir() {
 			return fmt.Errorf("result directory does not exist: %s", filepath.Dir(*outputFlag))
+		}
+		if _, err := os.Lstat(*outputFlag); err == nil {
+			return fmt.Errorf("result path already exists: %s", *outputFlag)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("check result path: %w", err)
 		}
 	}
 	return nil
@@ -209,11 +221,21 @@ type phaseResult struct {
 	Resources       resourceUsage     `json:"resources"`
 }
 
+type phaseTiming struct {
+	now   func() time.Time
+	start func()
+	stop  func()
+}
+
+func measure(concurrency int, duration time.Duration, operations int64, operation func() error) phaseResult {
+	return measurePhase(concurrency, duration, operations, operation, phaseTiming{now: time.Now})
+}
+
 // A closed loop with exactly concurrency workers. Stop launching at the end of
 // the window, then wait for every in-flight operation. Count that drain time in
 // the throughput denominator, so unfinished work cannot inflate the result.
 // For Go's Benchmark API, duration=0 instead executes exactly operations calls.
-func measure(concurrency int, duration time.Duration, operations int64, operation func() error) phaseResult {
+func measurePhase(concurrency int, duration time.Duration, operations int64, operation func() error, timing phaseTiming) phaseResult {
 	workers := make([]workerStats, concurrency)
 	var ready, finished sync.WaitGroup
 	ready.Add(concurrency)
@@ -228,7 +250,7 @@ func measure(concurrency int, duration time.Duration, operations int64, operatio
 			ready.Done()
 			<-gate
 			for {
-				start := time.Now()
+				start := timing.now()
 				if duration > 0 {
 					if !start.Before(deadline) {
 						return
@@ -240,7 +262,7 @@ func measure(concurrency int, duration time.Duration, operations int64, operatio
 					}
 				}
 				err := operation()
-				elapsed := time.Since(start)
+				elapsed := timing.now().Sub(start)
 				stats.all.add(elapsed)
 				if err == nil {
 					stats.successes++
@@ -258,11 +280,17 @@ func measure(concurrency int, duration time.Duration, operations int64, operatio
 	ready.Wait()
 	beforeTry, beforeCommit, beforeCancel := preparedCount.Load(), committedCount.Load(), rolledBackCount.Load()
 	resourceSampler := startResourceSampler()
-	start := time.Now()
+	if timing.start != nil {
+		timing.start()
+	}
+	start := timing.now()
 	deadline = start.Add(duration)
 	close(gate)
 	finished.Wait()
-	end := time.Now()
+	end := timing.now()
+	if timing.stop != nil {
+		timing.stop()
+	}
 	resourceResult := resourceSampler.stop()
 	result := phaseResult{StartedAt: start.UTC(), FinishedAt: end.UTC(), LaunchSeconds: duration.Seconds(),
 		ElapsedSeconds: end.Sub(start).Seconds(), ErrorStages: make(map[string]uint64),
@@ -333,6 +361,7 @@ type resourceUsage struct {
 
 type resourceSnapshot struct {
 	cpuUsec    uint64
+	cpuValid   bool
 	memory     uint64
 	memoryMax  uint64
 	rss        uint64
@@ -349,21 +378,57 @@ func readUintFile(path string) uint64 {
 	return value
 }
 
-func readCgroupCPUUsec() uint64 {
-	file, err := os.Open("/sys/fs/cgroup/cpu.stat")
+func readCgroupCPUUsec(dir string) (uint64, bool) {
+	file, err := os.Open(filepath.Join(dir, "cpu.stat"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) == 2 && fields[0] == "usage_usec" {
-			value, _ := strconv.ParseUint(fields[1], 10, 64)
-			return value
+			value, err := strconv.ParseUint(fields[1], 10, 64)
+			return value, err == nil
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// Resolve the unified cgroup relative to its mount root. A private namespace
+// usually exposes both paths as "/", while a bind mount can expose a subtree.
+func resolveCgroupV2Dir(cgroup, mountinfo string) string {
+	var path string
+	for _, line := range strings.Split(cgroup, "\n") {
+		if unified, ok := strings.CutPrefix(line, "0::"); ok && filepath.IsAbs(unified) {
+			// The kernel can use "/.." for a process outside the namespace root.
+			if unified == "/.." || strings.HasPrefix(unified, "/../") {
+				return ""
+			}
+			path = filepath.Clean(unified)
+			break
+		}
+	}
+	if path == "" {
+		return ""
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	var dir string
+	bestRootLength := 0
+	for _, line := range strings.Split(mountinfo, "\n") {
+		before, after, ok := strings.Cut(line, " - ")
+		fields, fs := strings.Fields(before), strings.Fields(after)
+		if !ok || len(fields) < 5 || len(fs) == 0 || fs[0] != "cgroup2" {
+			continue
+		}
+		root, mount := unescape.Replace(fields[3]), unescape.Replace(fields[4])
+		relative, err := filepath.Rel(root, path)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, "../") || len(root) <= bestRootLength {
+			continue
+		}
+		dir, bestRootLength = filepath.Join(mount, relative), len(root)
+	}
+	return dir
 }
 
 func readProcessRSS() uint64 {
@@ -383,16 +448,20 @@ func readProcessRSS() uint64 {
 	return 0
 }
 
-func snapshotResources() resourceSnapshot {
-	cpuMaxBytes, _ := os.ReadFile("/sys/fs/cgroup/cpu.max")
-	return resourceSnapshot{cpuUsec: readCgroupCPUUsec(),
-		memory:    readUintFile("/sys/fs/cgroup/memory.current"),
-		memoryMax: readUintFile("/sys/fs/cgroup/memory.max"),
-		rss:       readProcessRSS(), cpuMax: strings.TrimSpace(string(cpuMaxBytes)),
-		goroutines: runtime.NumGoroutine()}
+func snapshotResources(dir string) resourceSnapshot {
+	snapshot := resourceSnapshot{rss: readProcessRSS(), goroutines: runtime.NumGoroutine()}
+	if dir != "" {
+		snapshot.cpuUsec, snapshot.cpuValid = readCgroupCPUUsec(dir)
+		snapshot.memory = readUintFile(filepath.Join(dir, "memory.current"))
+		snapshot.memoryMax = readUintFile(filepath.Join(dir, "memory.max"))
+		cpuMax, _ := os.ReadFile(filepath.Join(dir, "cpu.max"))
+		snapshot.cpuMax = strings.TrimSpace(string(cpuMax))
+	}
+	return snapshot
 }
 
 type resourceRun struct {
+	dir     string
 	started resourceSnapshot
 	current atomic.Pointer[resourceSnapshot]
 	stopCh  chan struct{}
@@ -400,7 +469,10 @@ type resourceRun struct {
 }
 
 func startResourceSampler() *resourceRun {
-	run := &resourceRun{started: snapshotResources(), stopCh: make(chan struct{}), done: make(chan struct{})}
+	cgroup, _ := os.ReadFile("/proc/self/cgroup")
+	mountinfo, _ := os.ReadFile("/proc/self/mountinfo")
+	dir := resolveCgroupV2Dir(string(cgroup), string(mountinfo))
+	run := &resourceRun{dir: dir, started: snapshotResources(dir), stopCh: make(chan struct{}), done: make(chan struct{})}
 	initial := run.started
 	run.current.Store(&initial)
 	go func() {
@@ -410,7 +482,7 @@ func startResourceSampler() *resourceRun {
 		for {
 			select {
 			case <-ticker.C:
-				snapshot := snapshotResources()
+				snapshot := snapshotResources(run.dir)
 				previous := run.current.Load()
 				if snapshot.memory < previous.memory {
 					snapshot.memory = previous.memory
@@ -431,7 +503,7 @@ func startResourceSampler() *resourceRun {
 }
 
 func (r *resourceRun) stop() resourceUsage {
-	end := snapshotResources()
+	end := snapshotResources(r.dir)
 	close(r.stopCh)
 	<-r.done
 	return summarizeResources(r.started, end, *r.current.Load())
@@ -452,7 +524,7 @@ func summarizeResources(start, end, peak resourceSnapshot) resourceUsage {
 		ProcessRSSEndBytes: end.rss, ProcessRSSPeakBytes: peak.rss,
 		ProcessGoroutinePeak: peak.goroutines, CgroupCPUMax: start.cpuMax,
 		CgroupMemoryMaxBytes: start.memoryMax, SamplingIntervalMS: 500}
-	if start.cpuUsec != 0 && end.cpuUsec >= start.cpuUsec {
+	if start.cpuValid && end.cpuValid && end.cpuUsec >= start.cpuUsec {
 		seconds := float64(end.cpuUsec-start.cpuUsec) / 1e6
 		usage.CgroupCPUUsageCPUSeconds = &seconds
 	}

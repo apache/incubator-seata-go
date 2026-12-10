@@ -28,6 +28,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/natefinch/lumberjack"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+
 	"seata.apache.org/seata-go/v2/pkg/client"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc"
@@ -83,7 +87,7 @@ func completeBranch(xid string, err error) {
 
 func initialize() error {
 	initOnce.Do(func() {
-		if err := validateLoadFlags(); err != nil {
+		if err := validateWorkloadFlags(); err != nil {
 			initErr = err
 			return
 		}
@@ -96,7 +100,13 @@ func initialize() error {
 		}
 
 		client.InitPath(configPath)
-		log.InitWithOption(*logPathFlag, log.WarnLevel)
+		// Getty's event loops are running. Replace only the SDK logger.
+		sink := &lumberjack.Logger{
+			Filename: *logPathFlag, MaxSize: 10, MaxBackups: 5, MaxAge: 30,
+		}
+		encoder := zapcore.NewConsoleEncoder(zap.NewProductionEncoderConfig())
+		core := zapcore.NewCore(encoder, zapcore.AddSync(sink), zap.WarnLevel)
+		log.SetLogger(zap.New(core, zap.AddCaller()).Sugar())
 		proxy, initErr = tcc.NewTCCServiceProxy(&benchmarkTCCService{})
 	})
 	return initErr
@@ -190,24 +200,22 @@ func TestTCCSmoke(t *testing.T) {
 }
 
 func BenchmarkTCC(b *testing.B) {
+	b.StopTimer()
 	if *configPathFlag == "" {
 		b.Skipf("set %s to run the integration benchmark", configEnv)
-	}
-	if err := validateLoadFlags(); err != nil {
-		b.Fatal(err)
 	}
 	if err := initialize(); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	result := measure(*concurrencyFlag, 0, int64(b.N), runTransaction)
-	b.StopTimer()
-	b.ReportMetric(float64(result.Successes)/b.Elapsed().Seconds(), "txn/s")
+	result := measurePhase(*concurrencyFlag, 0, int64(b.N), runTransaction,
+		phaseTiming{now: time.Now, start: b.StartTimer, stop: b.StopTimer})
+	b.ReportMetric(result.SuccessfulTPS, "txn/s")
 	b.ReportMetric(result.SuccessLatency.P95MS, "p95-ms")
 	b.ReportMetric(result.SuccessLatency.P99MS, "p99-ms")
-	if result.Resources.CgroupCPUUsageCPUSeconds != nil {
-		b.ReportMetric(*result.Resources.CgroupCPUUsageCPUSeconds/b.Elapsed().Seconds(), "cgroup-cpu-cores")
+	if result.Resources.CgroupCPUUsageCPUSeconds != nil && result.ElapsedSeconds > 0 {
+		b.ReportMetric(*result.Resources.CgroupCPUUsageCPUSeconds/result.ElapsedSeconds, "cgroup-cpu-cores")
 	}
 	b.ReportMetric(float64(result.Resources.CgroupMemoryPeakBytes)/(1024*1024), "cgroup-peak-MiB")
 	if err := validateSuccessfulPhase(result); err != nil {
