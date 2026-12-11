@@ -72,7 +72,7 @@ func TestRegisterATResourceDuringReconnect(t *testing.T) {
 				if session <= tt.reconnects {
 					// The old session's reply reaches the caller after the new session replays.
 					session++
-					require.NoError(t, cache.RegisterCachedResources())
+					require.NoError(t, cache.RegisterCachedResources(nil))
 					return nil
 				}
 				return tt.rpcErr
@@ -113,7 +113,7 @@ func TestRegisterCachedATResourcesDoesNotOverwriteReplacement(t *testing.T) {
 	cache.RegisterResourceManager(manager)
 
 	replayResult := make(chan error, 1)
-	go func() { replayResult <- cache.RegisterCachedResources() }()
+	go func() { replayResult <- cache.RegisterCachedResources(nil) }()
 	select {
 	case <-replayStarted:
 	case <-time.After(time.Second):

@@ -54,4 +54,5 @@ func TestDBType_StringValidation(t *testing.T) {
 	assert.Contains(t, DBTypePostgreSQL.String(), "PostgreSQL")
 	assert.Contains(t, DBTypeSQLServer.String(), "SQLServer")
 	assert.Contains(t, DBTypeOracle.String(), "Oracle")
+	assert.Contains(t, DBTypeMARIADB.String(), "MARIADB")
 }

@@ -24,12 +24,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	go_ora "github.com/sijms/go-ora/v2"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	mysql2 "seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource/mysql"
@@ -41,6 +44,14 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
+var (
+	oracleConnStrSIDPattern     = regexp.MustCompile(`(?i)\bSID\s*=\s*([^\s)]+)`)
+	oracleConnStrServicePattern = regexp.MustCompile(`(?i)SERVICE[_[:space:]]*NAME\s*=\s*([^\s)]+)`)
+	oracleConnStrHostPattern    = regexp.MustCompile(`(?i)\bHOST\s*=\s*([^\s)]+)`)
+	oracleConnStrPortPattern    = regexp.MustCompile(`(?i)\bPORT\s*=\s*([^\s)]+)`)
+	oracleJDBCServerPattern     = regexp.MustCompile(`(?i)@//([^/]+)`)
+)
+
 const (
 	// SeataATMySQLDriver MySQL driver for AT mode
 	SeataATMySQLDriver = "seata-at-mysql"
@@ -50,6 +61,8 @@ const (
 	SeataXAMySQLDriver = "seata-xa-mysql"
 	// SeataXAPostgresDriver PostgreSQL driver for XA mode
 	SeataXAPostgresDriver = "seata-xa-postgres"
+	// SeataXAOracleDriver Oracle driver for XA mode
+	SeataXAOracleDriver = "seata-xa-oracle"
 )
 
 type driverDescriptor struct {
@@ -81,6 +94,11 @@ var (
 		SeataATMySQLDriver:    mySQLDriverDescriptor,
 		SeataATPostgresDriver: postgresDriverDescriptor,
 	}
+	oracleDriverDescriptor = driverDescriptor{
+		dbType:      types.DBTypeOracle,
+		target:      &go_ora.OracleDriver{},
+		parseDBName: parseOracleDBName,
+	}
 )
 
 func initDriver() {
@@ -105,6 +123,16 @@ func initDriver() {
 			descriptor: postgresDriverDescriptor,
 			target:     stdlib.GetDefaultDriver(),
 			targetName: "pgx",
+		},
+	})
+
+	sql.Register(SeataXAOracleDriver, &seataXADriver{
+		seataDriver: &seataDriver{
+			branchType: branch.BranchTypeXA,
+			transType:  types.XAMode,
+			descriptor: oracleDriverDescriptor,
+			target:     &go_ora.OracleDriver{},
+			targetName: "oracle",
 		},
 	})
 }
@@ -218,15 +246,17 @@ func (d *seataDriver) getOpenConnectorProxy(connector driver.Connector, dbType t
 	if err != nil {
 		return nil, fmt.Errorf("parse db name: %w", err)
 	}
-	metaCache = d.descriptor.newTableMetaCache(db, dbName)
 	options := []dbOption{
-		withResourceID(parseResourceID(dataSourceName)),
+		withResourceID(parseResourceID(dataSourceName, dbType)),
 		withTarget(db),
 		withBranchType(d.branchType),
 		withDBType(dbType),
 		withDBName(dbName),
 		withConnector(connector),
-		withTableMetaCache(metaCache),
+	}
+	if d.descriptor.newTableMetaCache != nil {
+		metaCache = d.descriptor.newTableMetaCache(db, dbName)
+		options = append(options, withTableMetaCache(metaCache))
 	}
 	res, err := newResource(options...)
 	if err != nil {
@@ -268,6 +298,14 @@ func parsePostgresDBName(dsn string) (string, error) {
 	return cfg.Database, nil
 }
 
+func parseOracleDBName(dsn string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", err
+	}
+	return oracleDatabaseName(u), nil
+}
+
 func (d *seataDriver) getTargetDriverName() string {
 	return d.targetName
 }
@@ -285,13 +323,152 @@ func (t *dsnConnector) Driver() driver.Driver {
 	return t.driver
 }
 
-func parseResourceID(dsn string) string {
+func parseResourceID(dsn string, dbType types.DBType) string {
+	if dbType == types.DBTypeOracle {
+		if res := oracleResourceID(dsn); res != "" {
+			return strings.ReplaceAll(res, ",", "|")
+		}
+	}
 	i := strings.Index(dsn, "?")
 	res := dsn
 	if i > 0 {
 		res = dsn[:i]
 	}
 	return strings.ReplaceAll(res, ",", "|")
+}
+
+func oracleResourceID(dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return ""
+	}
+	if dbName := oracleDatabaseName(u); dbName != "" {
+		if server := oracleServerName(u.Query()); server != "" {
+			u.Host = server
+		}
+		u.Path = "/" + dbName
+		u.RawQuery = ""
+		return u.String()
+	}
+	return ""
+}
+
+func oracleDatabaseName(u *url.URL) string {
+	if dbName := oracleQueryDatabaseName(u.Query()); dbName != "" {
+		return dbName
+	}
+	if dbName := oracleConnStrDatabaseName(u.Query()); dbName != "" {
+		return dbName
+	}
+	return strings.Trim(u.Path, "/")
+}
+
+func oracleQueryDatabaseName(query url.Values) string {
+	return oracleQueryValue(query, "SID", "SERVICE NAME")
+}
+
+func oracleConnStrDatabaseName(query url.Values) string {
+	for key, values := range query {
+		if normalizeOracleQueryKey(key) != "CONNSTR" {
+			continue
+		}
+		for _, value := range values {
+			if dbName := oracleDatabaseNameFromConnStr(value); dbName != "" {
+				return dbName
+			}
+		}
+	}
+	return ""
+}
+
+func oracleServerName(query url.Values) string {
+	if server := oracleQueryValue(query, "SERVER"); server != "" {
+		return server
+	}
+	for key, values := range query {
+		if normalizeOracleQueryKey(key) != "CONNSTR" {
+			continue
+		}
+		for _, value := range values {
+			if server := oracleServerNameFromConnStr(value); server != "" {
+				return server
+			}
+		}
+	}
+	return ""
+}
+
+func oracleServerNameFromConnStr(connStr string) string {
+	if server := oracleConnStrPatternValue(oracleJDBCServerPattern, connStr); server != "" {
+		return server
+	}
+	host := oracleConnStrPatternValue(oracleConnStrHostPattern, connStr)
+	if host == "" {
+		return ""
+	}
+	if port := oracleConnStrPatternValue(oracleConnStrPortPattern, connStr); port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+func oracleDatabaseNameFromConnStr(connStr string) string {
+	connStr = strings.TrimSpace(connStr)
+	if connStr == "" {
+		return ""
+	}
+	if dbName := oracleConnStrPatternValue(oracleConnStrSIDPattern, connStr); dbName != "" {
+		return dbName
+	}
+	if dbName := oracleConnStrPatternValue(oracleConnStrServicePattern, connStr); dbName != "" {
+		return dbName
+	}
+	return oracleConnStrPathDatabaseName(connStr)
+}
+
+func oracleConnStrPatternValue(pattern *regexp.Regexp, connStr string) string {
+	matches := pattern.FindStringSubmatch(connStr)
+	if len(matches) < 2 {
+		return ""
+	}
+	return oracleCleanDatabaseName(matches[1])
+}
+
+func oracleConnStrPathDatabaseName(connStr string) string {
+	idx := strings.LastIndex(connStr, "/")
+	if idx < 0 || idx == len(connStr)-1 {
+		return ""
+	}
+	dbName := connStr[idx+1:]
+	if end := strings.IndexAny(dbName, "?)"); end >= 0 {
+		dbName = dbName[:end]
+	}
+	return oracleCleanDatabaseName(dbName)
+}
+
+func oracleCleanDatabaseName(dbName string) string {
+	return strings.Trim(strings.TrimSpace(dbName), `"'`)
+}
+
+func oracleQueryValue(query url.Values, names ...string) string {
+	for _, name := range names {
+		for key, values := range query {
+			if normalizeOracleQueryKey(key) != name {
+				continue
+			}
+			for _, value := range values {
+				if value = strings.TrimSpace(value); value != "" {
+					return value
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeOracleQueryKey(key string) string {
+	key = strings.ReplaceAll(key, "_", " ")
+	return strings.ToUpper(strings.Join(strings.Fields(key), " "))
 }
 
 func selectDBVersion(ctx context.Context, conn driver.Conn) (string, error) {
