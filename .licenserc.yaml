@@ -66,6 +66,7 @@ header: # `header` section is configurations for source codes license header.
     - 'pkg/datasource/sql/util/convert.go'
     - 'pkg/datasource/sql/util/ctxutil.go'
     - 'pkg/datasource/sql/util/sql.go'
+    - 'pkg/util/convert/convert.go'
   comment: on-failure # on what condition license-eye will comment on the pull request, `on-failure`, `always`, `never`.
 
   language:
