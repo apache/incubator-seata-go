@@ -158,11 +158,12 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 
 			if resp.StatusCode >= errHttpCode {
 				errStr := fmt.Sprintf("HTTP error: %d - %s", resp.StatusCode, string(body))
+				httpErr := errors.New(errStr)
 				retry := h.matchRetry(serviceTaskStateImpl, errStr)
 				if retry != nil {
-					return nil, errors.New(errStr), h.needRetry(ctx, serviceTaskStateImpl, retryCountMap, retry, err)
+					return nil, httpErr, h.needRetry(ctx, serviceTaskStateImpl, retryCountMap, retry, httpErr)
 				}
-				return nil, errors.New(errStr), false
+				return nil, httpErr, false
 			}
 
 			return []reflect.Value{
@@ -171,12 +172,16 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 			}, nil, false
 		}()
 
+		if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+			if !errors.Is(err, ctxErr) {
+				return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w (last err: %w)",
+					serviceTaskStateImpl.ServiceName(), ctxErr, err)
+			}
+			return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
+				serviceTaskStateImpl.ServiceName(), ctxErr)
+		}
 		if !shouldRetry {
 			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
-						serviceTaskStateImpl.ServiceName(), ctxErr)
-				}
 				return nil, fmt.Errorf("invoke Service[%s] failed, not satisfy retry config, the last err is %w",
 					serviceTaskStateImpl.ServiceName(), err)
 			}
@@ -201,6 +206,10 @@ func (h *HTTPClientImpl) matchRetry(impl *state.ServiceTaskStateImpl, str string
 }
 
 func (h *HTTPClientImpl) needRetry(ctx context.Context, impl *state.ServiceTaskStateImpl, countMap map[state.Retry]int, retry state.Retry, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+
 	attempt, exist := countMap[retry]
 	if !exist {
 		countMap[retry] = 0
@@ -219,7 +228,7 @@ func (h *HTTPClientImpl) needRetry(ctx context.Context, impl *state.ServiceTaskS
 		currentInterval = int64(intervalSecond * backoffRate * float64(attempt) * 1000)
 	}
 
-	log.Warnf("invoke service[%s.%s] failed, will retry after %s millis, current retry count: %s, current err: %s",
+	log.Warnf("invoke service[%s.%s] failed, will retry after %d millis, current retry count: %d, current err: %v",
 		impl.ServiceName(), impl.ServiceMethod(), currentInterval, attempt, err)
 
 	timer := time.NewTimer(time.Duration(currentInterval) * time.Millisecond)

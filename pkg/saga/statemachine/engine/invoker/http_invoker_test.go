@@ -30,8 +30,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/state"
+	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
 func TestHTTPInvokerInvokeSucceedWithOutRetry(t *testing.T) {
@@ -160,11 +163,13 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 		deadline       bool
 		transportError bool
 		transportPanic bool
+		contextError   bool
 	}{
 		{name: "already canceled", cancelBefore: true},
 		{name: "cancel after HTTP failure"},
 		{name: "cancel after transport failure", transportError: true},
 		{name: "cancel after transport panic", transportPanic: true},
+		{name: "transport returns cancellation", contextError: true},
 		{name: "deadline during retry", deadline: true},
 	}
 	for _, tt := range tests {
@@ -183,12 +188,17 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 
 			attempted := make(chan struct{})
 			var attempts atomic.Int32
+			transportErr := errors.New("fail")
 			client := &http.Client{Transport: retryRoundTripper(func(req *http.Request) (*http.Response, error) {
 				if attempts.Add(1) == 1 {
 					close(attempted)
 				}
 				if tt.transportError {
-					return nil, errors.New("fail")
+					return nil, transportErr
+				}
+				if tt.contextError {
+					cancel()
+					return nil, ctx.Err()
 				}
 				if tt.transportPanic {
 					panic("fail")
@@ -226,6 +236,15 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 				if !strings.Contains(err.Error(), "invoke Service[test] interrupted by context:") {
 					t.Errorf("Invoke error does not identify context interruption: %v", err)
 				}
+				if tt.transportError && !errors.Is(err, transportErr) {
+					t.Errorf("Invoke error lost the transport failure: %v", err)
+				}
+				if !tt.cancelBefore && !tt.transportError && !tt.transportPanic && !tt.contextError {
+					assert.Contains(t, err.Error(), "HTTP error: 500 - fail")
+				}
+				if tt.contextError {
+					assert.Equal(t, 1, strings.Count(err.Error(), ctx.Err().Error()))
+				}
 			case <-time.After(time.Second):
 				cancel()
 				select {
@@ -243,6 +262,68 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 				t.Errorf("HTTP attempts = %d, want %d", got, wantAttempts)
 			}
 		})
+	}
+}
+
+type httpRetryLogger struct {
+	log.Logger
+	afterWarn func()
+}
+
+func (l httpRetryLogger) Warnf(format string, args ...interface{}) {
+	l.Logger.Warnf(format, args...)
+	if l.afterWarn != nil {
+		l.afterWarn()
+	}
+}
+
+func captureHTTPRetryLogs(t *testing.T, afterWarn func()) *observer.ObservedLogs {
+	t.Helper()
+	core, entries := observer.New(zap.WarnLevel)
+	previous := log.GetLogger()
+	log.SetLogger(httpRetryLogger{Logger: zap.New(core).Sugar(), afterWarn: afterWarn})
+	t.Cleanup(func() { log.SetLogger(previous) })
+	return entries
+}
+
+func TestHTTPRetryAlreadyCanceled(t *testing.T) {
+	entries := captureHTTPRetryLogs(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client := NewHTTPClient("test", "http://example.invalid/", nil)
+	task := newHTTPServiceTaskStateWithRetry().(*state.ServiceTaskStateImpl)
+	retry := task.Retry()[0].(*state.RetryImpl)
+	for _, interval := range []float64{0, -1, 1} {
+		retry.SetIntervalSecond(interval)
+		if client.needRetry(ctx, task, make(map[state.Retry]int), retry, errors.New("fail")) {
+			t.Errorf("needRetry = true for canceled context with interval %v", interval)
+		}
+	}
+	assert.Zero(t, entries.Len(), "a canceled retry must not announce another attempt")
+}
+
+func TestHTTPRetryLogsLastFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entries := captureHTTPRetryLogs(t, cancel)
+	client := NewHTTPClient("test", "http://example.invalid/", &http.Client{
+		Transport: retryRoundTripper(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(strings.NewReader("fail")),
+			}, nil
+		}),
+	})
+	task := newHTTPServiceTaskStateWithRetry().(*state.ServiceTaskStateImpl)
+	task.Retry()[0].(*state.RetryImpl).SetIntervalSecond(0)
+	_, err := client.Call(ctx, task, nil)
+	assert.ErrorIs(t, err, context.Canceled)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "HTTP error: 500 - fail")
+	}
+	if assert.Len(t, entries.All(), 1) {
+		assert.Contains(t, entries.All()[0].Message, "HTTP error: 500 - fail")
+		assert.NotContains(t, entries.All()[0].Message, "%!")
 	}
 }
 
