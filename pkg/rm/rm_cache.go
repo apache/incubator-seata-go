@@ -83,6 +83,23 @@ func (d *ResourceManagerCache) RegisterCachedResources(conn connection.Connectio
 			return true
 		}
 
+		replayer, replayAware := resourceManager.(interface {
+			PrepareResourceReplay(func(Resource) error) func()
+			ReregisterResource(Resource) error
+		})
+		register := resourceManager.RegisterResource
+		if replayAware {
+			register = replayer.ReregisterResource
+		}
+		if connectionAware {
+			register = func(resource Resource) error {
+				return rmRemoting.RegisterResourceOnConnection(resource, conn)
+			}
+		}
+		if replayAware {
+			defer replayer.PrepareResourceReplay(register)()
+		}
+
 		resources := resourceManager.GetCachedResources()
 		if resources == nil {
 			return true
@@ -94,12 +111,6 @@ func (d *ResourceManagerCache) RegisterCachedResources(conn connection.Connectio
 				return true
 			}
 			// TODO: Merge resource IDs into one RegisterRMRequest to avoid one RPC round-trip per resource.
-			register := resourceManager.RegisterResource
-			if connectionAware {
-				register = func(resource Resource) error {
-					return rmRemoting.RegisterResourceOnConnection(resource, conn)
-				}
-			}
 			if err := register(resource); err != nil {
 				registrationErrs = append(registrationErrs, err)
 			}
