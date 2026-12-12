@@ -94,6 +94,89 @@ func TestRegisterATResourceDuringReconnect(t *testing.T) {
 	}
 }
 
+func TestRegisterATResourceReplaysMissedConnections(t *testing.T) {
+	replayErr := errors.New("TC C unavailable")
+	for _, tt := range []struct {
+		name         string
+		replayErr    error
+		nestedReplay bool
+	}{
+		{name: "register on both reconnecting TCs"},
+		{name: "preserve existing resource when a replay fails", replayErr: replayErr},
+		{name: "include a TC reconnecting during catch-up", nestedReplay: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := &DBResource{resourceID: "db"}
+			candidate := &DBResource{resourceID: previous.resourceID}
+			manager := &ATSourceManager{}
+			manager.resourceCache.Store(previous.resourceID, previous)
+			var replayed []string
+			send := func(tc string, err error) func(rm.Resource) error {
+				return func(resource rm.Resource) error {
+					require.Same(t, candidate, resource)
+					cached, _ := manager.resourceCache.Load(previous.resourceID)
+					require.Same(t, previous, cached, "publish only after all replay registrations succeed")
+					replayed = append(replayed, tc)
+					return err
+				}
+			}
+			defaultCalls := 0
+			manager.rmRemoting = &registrationRemoting{register: func(resource rm.Resource) error {
+				// TC A remains healthy and default registration keeps choosing it.
+				defaultCalls++
+				if defaultCalls == 1 {
+					registerB := send("B", nil)
+					manager.PrepareResourceReplay(func(resource rm.Resource) error {
+						if tt.nestedReplay {
+							manager.PrepareResourceReplay(send("D", nil))()
+						}
+						return registerB(resource)
+					})()
+					manager.PrepareResourceReplay(send("C", tt.replayErr))()
+				}
+				return nil
+			}}
+
+			err := manager.RegisterResource(candidate)
+			require.ErrorIs(t, err, tt.replayErr)
+			require.Equal(t, 1, defaultCalls, "catch-up must not load-balance back to TC A")
+			wantReplay := []string{"B", "C"}
+			if tt.nestedReplay {
+				wantReplay = append(wantReplay, "D")
+			}
+			require.Equal(t, wantReplay, replayed)
+			require.Empty(t, manager.registrations)
+			require.Empty(t, manager.replays)
+			cached, _ := manager.resourceCache.Load(candidate.resourceID)
+			if tt.replayErr != nil {
+				require.Same(t, previous, cached)
+			} else {
+				require.Same(t, candidate, cached)
+			}
+		})
+	}
+}
+
+func TestRegisterATResourceStartsDuringReplay(t *testing.T) {
+	manager := &ATSourceManager{rmRemoting: &registrationRemoting{register: func(rm.Resource) error { return nil }}}
+	resource := &DBResource{resourceID: "db"}
+	var replayed bool
+	finish := manager.PrepareResourceReplay(func(actual rm.Resource) error {
+		require.Same(t, resource, actual)
+		_, published := manager.resourceCache.Load(resource.resourceID)
+		require.False(t, published)
+		replayed = true
+		return nil
+	})
+	defer finish()
+
+	require.NoError(t, manager.RegisterResource(resource))
+	require.True(t, replayed, "opens starting during the scan must also register on its connection")
+	finish()
+	require.Empty(t, manager.registrations)
+	require.Empty(t, manager.replays)
+}
+
 func TestRegisterCachedATResourcesDoesNotOverwriteReplacement(t *testing.T) {
 	original := &DBResource{resourceID: "db"}
 	replacement := &DBResource{resourceID: original.resourceID}

@@ -145,12 +145,18 @@ func TestResourceManagerCache_RegisterCachedResourcesFallsBackForLegacyRMRemotin
 
 type replayResourceManager struct {
 	*MockResourceManager
-	prepare    func()
+	prepare    func(func(Resource) error)
+	finish     func()
 	reregister func(Resource) error
 }
 
-func (m *replayResourceManager) PrepareResourceReplay() {
-	m.prepare()
+func (m *replayResourceManager) PrepareResourceReplay(register func(Resource) error) func() {
+	m.prepare(register)
+	return func() {
+		if m.finish != nil {
+			m.finish()
+		}
+	}
 }
 
 func (m *replayResourceManager) ReregisterResource(resource Resource) error {
@@ -167,10 +173,11 @@ func TestResourceManagerCache_PreparesReplayBeforeReadingResources(t *testing.T)
 			if populated {
 				resources.Store("resource", resource)
 			}
-			prepared, registered := false, false
+			prepared, registered, finished := false, false, false
 			manager := &replayResourceManager{
 				MockResourceManager: NewMockResourceManager(ctrl),
-				prepare:             func() { prepared = true },
+				prepare:             func(func(Resource) error) { prepared = true },
+				finish:              func() { finished = true },
 				reregister: func(actual Resource) error {
 					assert.True(t, prepared)
 					assert.Same(t, resource, actual)
@@ -193,6 +200,7 @@ func TestResourceManagerCache_PreparesReplayBeforeReadingResources(t *testing.T)
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, populated, registered)
+			assert.True(t, finished, "finish replay even when the cache is empty or registration fails")
 		})
 	}
 }
@@ -202,10 +210,15 @@ func TestResourceManagerCache_PreparesReplayOnExplicitConnection(t *testing.T) {
 	resource := NewMockResource(ctrl)
 	resources := &sync.Map{}
 	resources.Store("resource", resource)
-	prepared := false
+	prepared, finished := false, false
+	var replayRegistration func(Resource) error
 	manager := &replayResourceManager{
 		MockResourceManager: NewMockResourceManager(ctrl),
-		prepare:             func() { prepared = true },
+		prepare: func(register func(Resource) error) {
+			prepared = true
+			replayRegistration = register
+		},
+		finish: func() { finished = true },
 		reregister: func(Resource) error {
 			t.Fatal("replay must use the explicit connection")
 			return nil
@@ -213,6 +226,7 @@ func TestResourceManagerCache_PreparesReplayOnExplicitConnection(t *testing.T) {
 	}
 	manager.EXPECT().GetCachedResources().DoAndReturn(func() *sync.Map {
 		assert.True(t, prepared, "prepare replay before scanning the cache")
+		assert.False(t, finished)
 		return resources
 	})
 	remoting := &fakeConnectionAwareRMRemoting{registered: make(map[Resource]connection.Connection)}
@@ -222,7 +236,13 @@ func TestResourceManagerCache_PreparesReplayOnExplicitConnection(t *testing.T) {
 	conn := testConnection{}
 
 	assert.NoError(t, cache.RegisterCachedResources(conn))
+	assert.True(t, finished, "release the replay connection after scanning the cache")
 	assert.Equal(t, conn, remoting.registered[resource])
+	pending := NewMockResource(ctrl)
+	if assert.NotNil(t, replayRegistration) {
+		assert.NoError(t, replayRegistration(pending))
+		assert.Equal(t, conn, remoting.registered[pending], "missed resources must use the same replay connection")
+	}
 }
 
 func TestResourceManagerCache_RegisterCachedResourcesContinuesAfterError(t *testing.T) {

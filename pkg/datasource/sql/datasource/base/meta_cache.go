@@ -210,6 +210,9 @@ func (c *BaseTableMetaCache) GetTableMeta(ctx context.Context, key types.TableMe
 
 // Destroy stops the cache workers and waits for them to release their connections.
 func (c *BaseTableMetaCache) Destroy() error {
+	if c == nil {
+		return nil
+	}
 	c.workerMu.Lock()
 	defer c.workerMu.Unlock()
 	if c.stopWorkers != nil {

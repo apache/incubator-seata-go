@@ -355,6 +355,13 @@ func TestBaseTableMetaCache_GetTableMeta(t *testing.T) {
 	}
 }
 
+func TestBaseTableMetaCache_DestroyUninitialized(t *testing.T) {
+	for _, cache := range []*BaseTableMetaCache{nil, {}} {
+		assert.NoError(t, cache.Destroy())
+		assert.NoError(t, cache.Destroy())
+	}
+}
+
 type shutdownTrigger struct {
 	mockTrigger
 	started  chan struct{}

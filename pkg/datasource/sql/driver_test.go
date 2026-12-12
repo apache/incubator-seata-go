@@ -152,17 +152,19 @@ func TestATOpenConnectorRejectsUnknownDriverAndBadDSN(t *testing.T) {
 
 type closeTrackingMetaCache struct {
 	resourceTestMetaReader
-	destroyed bool
+	destroyed  bool
+	destroyErr error
 }
 
 func (c *closeTrackingMetaCache) Destroy() error {
 	c.destroyed = true
-	return nil
+	return c.destroyErr
 }
 
 func TestATOpenConnectorRegistrationFailureClosesUnpublishedResource(t *testing.T) {
 	dsn := "root:pass@tcp(mock:3306)/test"
 	registerErr := errors.New("TC unavailable")
+	cleanupErr := errors.New("cache cleanup failed")
 	var published *DBResource
 	manager := &ATSourceManager{}
 	manager.rmRemoting = &registrationRemoting{register: func(resource rm.Resource) error {
@@ -176,7 +178,7 @@ func TestATOpenConnectorRegistrationFailureClosesUnpublishedResource(t *testing.
 	registerResourceManagerForTest(t, manager)
 
 	d := &seataDriver{branchType: branch.BranchTypeAT, transType: types.ATMode, descriptor: mySQLDriverDescriptor}
-	metaCache := &closeTrackingMetaCache{}
+	metaCache := &closeTrackingMetaCache{destroyErr: cleanupErr}
 	d.descriptor.newTableMetaCache = func(*sql.DB, string) datasource.TableMetaCache { return metaCache }
 	target := disconnectedTestConnector{}
 	for _, replace := range []bool{false, true} {
@@ -188,6 +190,7 @@ func TestATOpenConnectorRegistrationFailureClosesUnpublishedResource(t *testing.
 		metaCache.destroyed = false
 		connector, err := d.getOpenConnectorProxy(target, types.DBTypeMySQL, pool, dsn)
 		require.ErrorIs(t, err, registerErr)
+		require.ErrorIs(t, err, cleanupErr)
 		require.Nil(t, connector)
 		require.True(t, metaCache.destroyed)
 		require.ErrorContains(t, pool.Ping(), "database is closed")
@@ -197,6 +200,69 @@ func TestATOpenConnectorRegistrationFailureClosesUnpublishedResource(t *testing.
 			require.Same(t, published, cached)
 		}
 	}
+}
+
+func TestATOpenConnectorPanicClosesUnpublishedResource(t *testing.T) {
+	for _, stage := range []string{"resource initialization", "resource manager lookup", "registration"} {
+		t.Run(stage, func(t *testing.T) {
+			var panicValue any = errors.New("open panicked")
+			manager := &ATSourceManager{rmRemoting: &registrationRemoting{register: func(rm.Resource) error {
+				panic(panicValue)
+			}}}
+			registerResourceManagerForTest(t, manager)
+			var target driver.Connector = disconnectedTestConnector{}
+			switch stage {
+			case "resource initialization":
+				connector := mock.NewMockTestDriverConnector(gomock.NewController(t))
+				connector.EXPECT().Connect(gomock.Any()).DoAndReturn(func(context.Context) (driver.Conn, error) {
+					panic(panicValue)
+				})
+				target = connector
+			case "resource manager lookup":
+				rm.GetRmCacheInstance().UnregisterResourceManager(branch.BranchTypeAT)
+				panicValue = fmt.Sprintf("No ResourceManagerCache for BranchType: %v", branch.BranchTypeAT)
+			}
+			pool := sql.OpenDB(target)
+			t.Cleanup(func() { _ = pool.Close() })
+			metaCache := &closeTrackingMetaCache{destroyErr: errors.New("cache cleanup failed")}
+			d := &seataDriver{branchType: branch.BranchTypeAT, descriptor: mySQLDriverDescriptor}
+			d.descriptor.newTableMetaCache = func(*sql.DB, string) datasource.TableMetaCache { return metaCache }
+
+			require.PanicsWithValue(t, panicValue, func() {
+				_, _ = d.getOpenConnectorProxy(target, types.DBTypeMySQL, pool, "root:pass@tcp(mock:3306)/test")
+			})
+			require.True(t, metaCache.destroyed)
+			require.ErrorContains(t, pool.Ping(), "database is closed")
+			require.Empty(t, manager.registrations)
+		})
+	}
+}
+
+func TestATOpenConnectorKeepsPublishedResourceOpen(t *testing.T) {
+	manager := &ATSourceManager{rmRemoting: &registrationRemoting{register: func(rm.Resource) error { return nil }}}
+	registerResourceManagerForTest(t, manager)
+	target := disconnectedTestConnector{}
+	pool := sql.OpenDB(target)
+	t.Cleanup(func() { _ = pool.Close() })
+	metaCache := &closeTrackingMetaCache{}
+	d := &seataDriver{branchType: branch.BranchTypeAT, descriptor: mySQLDriverDescriptor}
+	d.descriptor.newTableMetaCache = func(*sql.DB, string) datasource.TableMetaCache { return metaCache }
+
+	connector, err := d.getOpenConnectorProxy(target, types.DBTypeMySQL, pool, "root:pass@tcp(mock:3306)/test")
+	require.NoError(t, err)
+	res := connector.(*seataConnector).res
+	cached, ok := manager.resourceCache.Load(res.resourceID)
+	require.True(t, ok)
+	require.Same(t, res, cached)
+	require.False(t, metaCache.destroyed)
+	require.EqualError(t, pool.Ping(), "test connector has no server")
+}
+
+func TestATOpenConnectorCleanupWithoutPool(t *testing.T) {
+	d := &seataDriver{branchType: branch.BranchTypeAT}
+	connector, err := d.getOpenConnectorProxy(disconnectedTestConnector{}, types.DBTypeOracle, nil, "")
+	require.ErrorContains(t, err, "resolve AT undo log manager for DBTypeOracle")
+	require.Nil(t, connector)
 }
 
 func TestATOpenConnectorRequiresUndoManager(t *testing.T) {

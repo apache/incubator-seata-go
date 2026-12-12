@@ -224,16 +224,21 @@ func (d *seataDriver) getOpenConnectorProxy(connector driver.Connector, dbType t
 	db *sql.DB, dataSourceName string) (_ driver.Connector, err error) {
 	var metaCache datasource.TableMetaCache
 	var undoMgr undo.UndoLogManager
+	published := false
 	if d.branchType == branch.BranchTypeAT {
 		defer func() {
-			if err == nil {
+			if published {
 				return
 			}
 			var cacheErr error
 			if metaCache != nil {
 				cacheErr = metaCache.Destroy()
 			}
-			if closeErr := db.Close(); cacheErr != nil || closeErr != nil {
+			var closeErr error
+			if db != nil {
+				closeErr = db.Close()
+			}
+			if err != nil && (cacheErr != nil || closeErr != nil) {
 				err = errors.Join(err, cacheErr, closeErr)
 			}
 		}()
@@ -269,6 +274,7 @@ func (d *seataDriver) getOpenConnectorProxy(connector driver.Connector, dbType t
 		log.Errorf("register resource: %v", err)
 		return nil, err
 	}
+	published = true
 	return &seataConnector{
 		transType:    d.transType,
 		branchType:   d.branchType,

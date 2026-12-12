@@ -50,7 +50,16 @@ type ATSourceManager struct {
 	rmRemoting    rm.RMRemoting
 
 	registrationMu sync.Mutex
-	replayEpoch    uint64
+	registrations  map[*atRegistration]struct{}
+	replays        map[*atResourceReplay]struct{}
+}
+
+type atRegistration struct {
+	replays []func(rm.Resource) error
+}
+
+type atResourceReplay struct {
+	register func(rm.Resource) error
 }
 
 func (a *ATSourceManager) GetBranchType() branch.BranchType {
@@ -66,33 +75,63 @@ func (a *ATSourceManager) GetCachedResources() *sync.Map {
 func (a *ATSourceManager) RegisterResource(res rm.Resource) error {
 	const maxRegistrationAttempts = 3
 
+	resourceID := res.GetResourceId()
+	registration := &atRegistration{}
 	a.registrationMu.Lock()
-	epoch := a.replayEpoch
+	if a.registrations == nil {
+		a.registrations = make(map[*atRegistration]struct{})
+	}
+	for replay := range a.replays {
+		registration.replays = append(registration.replays, replay.register)
+	}
+	a.registrations[registration] = struct{}{}
 	a.registrationMu.Unlock()
+	defer func() {
+		a.registrationMu.Lock()
+		delete(a.registrations, registration)
+		a.registrationMu.Unlock()
+	}()
 
+	registers := []func(rm.Resource) error{a.rmRemoting.RegisterResource}
 	for attempt := 0; attempt < maxRegistrationAttempts; attempt++ {
-		if err := a.rmRemoting.RegisterResource(res); err != nil {
-			return err
+		for _, register := range registers {
+			if err := register(res); err != nil {
+				return err
+			}
 		}
 		a.registrationMu.Lock()
-		if epoch == a.replayEpoch {
-			a.resourceCache.Store(res.GetResourceId(), res)
+		if len(registration.replays) == 0 {
+			a.resourceCache.Store(resourceID, res)
+			delete(a.registrations, registration)
 			a.registrationMu.Unlock()
 			return nil
 		}
 		// A reconnect may have scanned the cache before this resource was published.
-		epoch = a.replayEpoch
+		registers = registration.replays
+		registration.replays = nil
 		a.registrationMu.Unlock()
 	}
 	return fmt.Errorf("AT resource registration interrupted by reconnect after %d attempts", maxRegistrationAttempts)
 }
 
-// PrepareResourceReplay marks the start of reconnect replay before the cache scan,
-// independently of the connection used to send registration requests.
-func (a *ATSourceManager) PrepareResourceReplay() {
+// PrepareResourceReplay records the replay connection for unpublished resources.
+// The returned function ends the scan so later opens do not retain its connection.
+func (a *ATSourceManager) PrepareResourceReplay(register func(rm.Resource) error) func() {
+	replay := &atResourceReplay{register: register}
 	a.registrationMu.Lock()
-	a.replayEpoch++
+	if a.replays == nil {
+		a.replays = make(map[*atResourceReplay]struct{})
+	}
+	a.replays[replay] = struct{}{}
+	for registration := range a.registrations {
+		registration.replays = append(registration.replays, register)
+	}
 	a.registrationMu.Unlock()
+	return func() {
+		a.registrationMu.Lock()
+		delete(a.replays, replay)
+		a.registrationMu.Unlock()
+	}
 }
 
 // ReregisterResource restores TC registration without publishing a stale snapshot.

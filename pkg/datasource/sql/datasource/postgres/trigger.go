@@ -84,6 +84,9 @@ func (p *postgresTrigger) LoadAll(ctx context.Context, conn *sql.Conn, keys ...t
 	tableMetas := make(map[types.TableMetaKey]types.TableMeta, len(keys))
 	for _, key := range keys {
 		tableMeta, err := p.LoadOne(ctx, key, conn)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			continue
 		}

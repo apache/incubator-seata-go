@@ -84,6 +84,9 @@ func (m *mysqlTrigger) LoadAll(ctx context.Context, conn *sql.Conn, keys ...type
 	tableMetas := make(map[types.TableMetaKey]types.TableMeta, len(keys))
 	for _, key := range keys {
 		tableMeta, err := m.LoadOne(ctx, key, conn)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			continue
 		}
