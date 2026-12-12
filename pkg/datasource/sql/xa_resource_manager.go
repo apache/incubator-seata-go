@@ -28,7 +28,7 @@ import (
 	"github.com/bluele/gcache"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
-	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/xa"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
@@ -85,42 +85,35 @@ func (xaManager *XAResourceManager) xaTwoPhaseTimeoutChecker() {
 	for {
 		select {
 		case <-ticker.C:
-			xaManager.closeTimeoutXAConnections(time.Now())
+			xaManager.closeTimedOutPhaseTwoConnections(time.Now())
 		}
 	}
 }
 
-func (xaManager *XAResourceManager) closeTimeoutXAConnections(now time.Time) {
+func (xaManager *XAResourceManager) closeTimedOutPhaseTwoConnections(now time.Time) {
 	xaManager.resourceCache.Range(func(key, value any) bool {
 		source, ok := value.(*DBResource)
 		if !ok {
 			return true
 		}
-		// Held connections are kept for phase 2 only on engines that require the
-		// same session to complete it (MySQL before 8.0.29 and MariaDB). Oracle
-		// can complete a prepared branch from another session, so its held
-		// connections must still be reclaimed after the hold time. Otherwise an
-		// in-doubt branch would occupy an Oracle session forever.
-		if source.IsShouldBeHeld() && source.GetDbType() != types.DBTypeOracle {
-			return true
-		}
-
-		source.keeperMu.Lock()
+		source.scheduleCompensations()
 		source.GetKeeper().Range(func(key, value any) bool {
 			connectionXA, isConnectionXA := value.(*XAConn)
 			if !isConnectionXA {
 				return true
 			}
-
-			if connectionXA.prepareTime.IsZero() || now.Sub(connectionXA.prepareTime) <= xaManager.config.TwoPhaseHoldTime {
+			prepared, holdUntilPhaseTwo, preparedAt := connectionXA.phaseTwoTimeoutSnapshot()
+			if !prepared || holdUntilPhaseTwo {
 				return true
 			}
-			if err := connectionXA.CloseForce(); err != nil {
-				log.Errorf("Force close the xa xid:%s physical connection fail", connectionXA.txCtx.XID)
+
+			if now.Sub(preparedAt) > xaManager.config.TwoPhaseHoldTime {
+				if err := connectionXA.CloseForce(); err != nil {
+					log.Errorf("Force close the XA physical connection: %v", err)
+				}
 			}
 			return true
 		})
-		source.keeperMu.Unlock()
 		return true
 	})
 }
@@ -149,58 +142,74 @@ func (xaManager *XAResourceManager) xaIDBuilder(xid string, branchId uint64) XAX
 func (xaManager *XAResourceManager) finishBranch(ctx context.Context, xaID XAXid, branchResource rm.BranchResource) (*XAConn, error) {
 	resource, ok := xaManager.resourceCache.Load(branchResource.ResourceId)
 	if !ok {
-		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
+		err := fmt.Errorf("unknown resource for XA phase two, resourceId: %s", branchResource.ResourceId)
 		log.Errorf(err.Error())
 		return nil, err
 	}
 
 	dbResource, ok := resource.(*DBResource)
 	if !ok {
-		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
+		err := fmt.Errorf("invalid resource for XA phase two, resourceId: %s", branchResource.ResourceId)
 		log.Errorf(err.Error())
 		return nil, err
 	}
 
 	connectionProxyXA, err := dbResource.ConnectionForXA(ctx, xaID)
 	if err != nil {
-		err := fmt.Errorf("get connection for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
-		return nil, err
+		wrappedErr := fmt.Errorf(
+			"get connection for XA phase two, resourceId: %s: %w",
+			branchResource.ResourceId,
+			err,
+		)
+		log.Errorf(wrappedErr.Error())
+		return nil, wrappedErr
 	}
 
 	return connectionProxyXA, nil
 }
 
+func (c *XAConn) xaCommitPhaseTwo(ctx context.Context, xaXid XAXid, beforeRelease func()) (branch.BranchStatus, error) {
+	return c.runPhaseTwo(ctx, xaXid, true, xa.PhaseTwoCommit, beforeRelease)
+}
+
+// xaRollbackPhaseTwo is the rollback counterpart of xaCommitPhaseTwo: a
+// duplicate callback must not issue a second XA ROLLBACK after the first
+// callback has published a terminal outcome.
+func (c *XAConn) xaRollbackPhaseTwo(ctx context.Context, xaXid XAXid, beforeRelease func()) (branch.BranchStatus, error) {
+	return c.runPhaseTwo(ctx, xaXid, true, xa.PhaseTwoRollback, beforeRelease)
+}
+
 func (xaManager *XAResourceManager) BranchCommit(ctx context.Context, branchResource rm.BranchResource) (branch.BranchStatus, error) {
 	xaID := xaManager.xaIDBuilder(branchResource.Xid, uint64(branchResource.BranchId))
-	status, err := branchStatus(xaID.String())
-	if err != nil {
-		return branch.BranchStatusPhasetwoCommitFailedRetryable, err
-	}
-	if status == branch.BranchStatusPhasetwoCommitted {
-		return status, nil
-	}
-	if status == branch.BranchStatusPhasetwoRollbacked {
-		return branch.BranchStatusPhasetwoCommitFailedUnretryable,
-			fmt.Errorf("xa branch already rollbacked, xid: %s", xaID.String())
-	}
-
-	connectionProxyXA, err := xaManager.finishBranch(ctx, xaID, branchResource)
-	if err != nil {
-		return branch.BranchStatusPhasetwoCommitFailedRetryable, err
-	}
-	defer connectionProxyXA.Close()
-
-	if err := connectionProxyXA.XaCommit(ctx, xaID); err != nil {
-		log.Errorf("commit xa, resourceId: %s, err %v", branchResource.ResourceId, err)
-		if connectionProxyXA.isBranchCommitted(err) {
-			setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoCommitted)
+	if status, err := branchStatus(xaID.String()); err == nil {
+		switch status {
+		case branch.BranchStatusPhasetwoCommitted:
 			return branch.BranchStatusPhasetwoCommitted, nil
+		case branch.BranchStatusPhasetwoRollbacked:
+			return branch.BranchStatusPhasetwoCommitFailedUnretryable, fmt.Errorf(
+				"XA branch %s was already rolled back",
+				xaID.String(),
+			)
 		}
-		if connectionProxyXA.isBranchRollbacked(err) {
-			setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoRollbacked)
-			return branch.BranchStatusPhasetwoCommitFailedUnretryable, err
+	}
+
+	phaseTwoStatus, err := xaManager.executePhaseTwo(ctx, xaID, branchResource, xa.PhaseTwoCommit)
+	switch phaseTwoStatus {
+	case branch.BranchStatusPhasetwoCommitted:
+		return branch.BranchStatusPhasetwoCommitted, nil
+	case branch.BranchStatusPhasetwoRollbacked:
+		if err == nil {
+			err = fmt.Errorf(
+				"XA branch %s was already rolled back",
+				xaID.String(),
+			)
 		}
+		return branch.BranchStatusPhasetwoCommitFailedUnretryable, err
+	case branch.BranchStatusPhasetwoCommitFailedUnretryable:
+		return phaseTwoStatus, err
+	}
+	if err != nil {
+		log.Errorf("commit xa, resourceId: %s, err %v", branchResource.ResourceId, err)
 		return branch.BranchStatusPhasetwoCommitFailedRetryable, err
 	}
 
@@ -211,34 +220,35 @@ func (xaManager *XAResourceManager) BranchCommit(ctx context.Context, branchReso
 
 func (xaManager *XAResourceManager) BranchRollback(ctx context.Context, branchResource rm.BranchResource) (branch.BranchStatus, error) {
 	xaID := xaManager.xaIDBuilder(branchResource.Xid, uint64(branchResource.BranchId))
-	status, err := branchStatus(xaID.String())
-	if err != nil {
-		return branch.BranchStatusPhasetwoRollbackFailedRetryable, err
-	}
-	if status == branch.BranchStatusPhasetwoRollbacked {
-		return status, nil
-	}
-	if status == branch.BranchStatusPhasetwoCommitted {
-		return branch.BranchStatusPhasetwoRollbackFailedUnretryable,
-			fmt.Errorf("xa branch already committed, xid: %s", xaID.String())
-	}
-
-	connectionProxyXA, err := xaManager.finishBranch(ctx, xaID, branchResource)
-	if err != nil {
-		return branch.BranchStatusPhasetwoRollbackFailedUnretryable, err
-	}
-	defer connectionProxyXA.Close()
-
-	if err = connectionProxyXA.XaRollbackByBranchId(ctx, xaID); err != nil {
-		log.Errorf("rollback xa, resourceId: %s, err %v", branchResource.ResourceId, err)
-		if connectionProxyXA.isBranchRollbacked(err) {
-			setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoRollbacked)
+	if status, err := branchStatus(xaID.String()); err == nil {
+		switch status {
+		case branch.BranchStatusPhasetwoRollbacked:
 			return branch.BranchStatusPhasetwoRollbacked, nil
+		case branch.BranchStatusPhasetwoCommitted:
+			return branch.BranchStatusPhasetwoRollbackFailedUnretryable, fmt.Errorf(
+				"XA branch %s was already committed",
+				xaID.String(),
+			)
 		}
-		if connectionProxyXA.isBranchCommitted(err) {
-			setBranchStatus(xaID.String(), branch.BranchStatusPhasetwoCommitted)
-			return branch.BranchStatusPhasetwoRollbackFailedUnretryable, err
+	}
+
+	phaseTwoStatus, err := xaManager.executePhaseTwo(ctx, xaID, branchResource, xa.PhaseTwoRollback)
+	switch phaseTwoStatus {
+	case branch.BranchStatusPhasetwoRollbacked:
+		return branch.BranchStatusPhasetwoRollbacked, nil
+	case branch.BranchStatusPhasetwoCommitted:
+		if err == nil {
+			err = fmt.Errorf(
+				"XA branch %s was already committed",
+				xaID.String(),
+			)
 		}
+		return branch.BranchStatusPhasetwoRollbackFailedUnretryable, err
+	case branch.BranchStatusPhasetwoRollbackFailedUnretryable:
+		return phaseTwoStatus, err
+	}
+	if err != nil {
+		log.Errorf("rollback xa, resourceId: %s, err %v", branchResource.ResourceId, err)
 		return branch.BranchStatusPhasetwoRollbackFailedRetryable, err
 	}
 
@@ -283,4 +293,16 @@ func setBranchStatus(xaBranchXid string, status branch.BranchStatus) {
 		return
 	}
 	branchStatusCache.Set(xaBranchXid, status)
+}
+
+func (xaManager *XAResourceManager) executePhaseTwo(ctx context.Context, xid XAXid, resource rm.BranchResource, operation xa.PhaseTwoOperation) (branch.BranchStatus, error) {
+	value, ok := xaManager.resourceCache.Load(resource.ResourceId)
+	if !ok {
+		return branch.BranchStatusUnknown, fmt.Errorf("unknown resource for XA phase two: %s", resource.ResourceId)
+	}
+	db, ok := value.(*DBResource)
+	if !ok {
+		return branch.BranchStatusUnknown, fmt.Errorf("invalid resource for XA phase two: %s", resource.ResourceId)
+	}
+	return db.executePhaseTwo(ctx, xid, operation)
 }

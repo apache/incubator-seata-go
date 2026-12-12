@@ -20,6 +20,7 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"sync/atomic"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
@@ -37,13 +38,14 @@ type Conn struct {
 	autoCommit bool
 	dbName     string
 	dbType     types.DBType
-	invalid    bool
+	invalid    atomic.Bool
+	xaConn     *XAConn
 }
 
-func (c *Conn) invalidate() { c.invalid = true }
+func (c *Conn) invalidate() { c.invalid.Store(true) }
 
 func (c *Conn) IsValid() bool {
-	if c.invalid {
+	if c.invalid.Load() {
 		return false
 	}
 	if validator, ok := c.targetConn.(driver.Validator); ok {
@@ -56,6 +58,13 @@ func (c *Conn) IsValid() bool {
 // if the connection has been used before. If the driver returns ErrBadConn
 // the connection is discarded.
 func (c *Conn) ResetSession(ctx context.Context) error {
+	if c.xaConn != nil {
+		return c.xaConn.ResetSession(ctx)
+	}
+	return c.resetSession(ctx)
+}
+
+func (c *Conn) resetSession(ctx context.Context) error {
 	conn, ok := c.targetConn.(driver.SessionResetter)
 	if !ok {
 		return driver.ErrSkip
@@ -68,6 +77,9 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 
 // Prepare returns a prepared statement, bound to this connection.
 func (c *Conn) Prepare(query string) (driver.Stmt, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	s, err := c.targetConn.Prepare(query)
 	if err != nil {
 		return nil, err
@@ -84,6 +96,9 @@ func (c *Conn) Prepare(query string) (driver.Stmt, error) {
 
 // PrepareContext
 func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	conn, ok := c.targetConn.(driver.ConnPrepareContext)
 	if !ok {
 		stmt, err := c.targetConn.Prepare(query)
@@ -110,6 +125,9 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 
 // Exec warning: if you want to use global transaction, please use ExecContext function
 func (c *Conn) Exec(query string, args []driver.Value) (driver.Result, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	conn, ok := c.targetConn.(driver.Execer)
 	if !ok {
 		return nil, driver.ErrSkip
@@ -125,6 +143,9 @@ func (c *Conn) Exec(query string, args []driver.Value) (driver.Result, error) {
 
 // ExecContext
 func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	targetConn, ok := c.targetConn.(driver.ExecerContext)
 	if !ok {
 		return c.Exec(query, util.NamedValueToValue(args))
@@ -146,6 +167,9 @@ func normalizeDriverResult(ret driver.Result) driver.Result {
 
 // Query
 func (c *Conn) Query(query string, args []driver.Value) (driver.Rows, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	conn, ok := c.targetConn.(driver.Queryer)
 	if !ok {
 		return nil, driver.ErrSkip
@@ -176,6 +200,9 @@ func (c *Conn) Query(query string, args []driver.Value) (driver.Rows, error) {
 
 // QueryContext
 func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.beforeSQL(query); err != nil {
+		return nil, err
+	}
 	conn, ok := c.targetConn.(driver.QueryerContext)
 	if !ok {
 		return c.Query(query, util.NamedValueToValue(args))
@@ -193,6 +220,11 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 //
 // Deprecated: Drivers should implement ConnBeginTx instead (or additionally).
 func (c *Conn) Begin() (driver.Tx, error) {
+	if c.xaConn != nil {
+		if err := c.xaConn.checkBusinessUse(true); err != nil {
+			return nil, err
+		}
+	}
 	c.autoCommit = false
 
 	tx, err := c.targetConn.Begin()
@@ -217,6 +249,15 @@ func (c *Conn) Begin() (driver.Tx, error) {
 //
 //	global transaction according to tranCtx. If so, it needs to be included in the transaction management of seata
 func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.xaConn != nil {
+		if err := c.xaConn.checkBusinessUse(true); err != nil {
+			return nil, err
+		}
+	}
+	return c.beginTx(ctx, opts)
+}
+
+func (c *Conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if c.txCtx == nil {
 		c.txCtx = types.NewTxCtx()
 		if c.res != nil {
@@ -280,6 +321,12 @@ func (c *Conn) GetAutoCommit() bool {
 }
 
 func (c *Conn) newExecContext(txCtx *types.TransactionContext, query string, values []driver.Value, namedValues []driver.NamedValue) *types.ExecContext {
+	if c.xaConn != nil && exec.HasSQLHooks() {
+		c.xaConn.keeperMu.Lock()
+		c.xaConn.probeUntrusted = true
+		c.xaConn.detachOnPrepareKnown = false
+		c.xaConn.keeperMu.Unlock()
+	}
 	if txCtx == nil {
 		txCtx = c.txCtx
 	}
@@ -322,6 +369,16 @@ func (c *Conn) GetDbVersion() string {
 // Drivers must ensure all network calls made by Close
 // do not block indefinitely (e.g. apply a timeout).
 func (c *Conn) Close() error {
+	if c.xaConn != nil {
+		return c.xaConn.Close()
+	}
 	c.txCtx = types.NewTxCtx()
 	return c.targetConn.Close()
+}
+
+func (c *Conn) beforeSQL(query string) error {
+	if c == nil || c.xaConn == nil {
+		return nil
+	}
+	return c.xaConn.beforeBusinessSQL(query)
 }

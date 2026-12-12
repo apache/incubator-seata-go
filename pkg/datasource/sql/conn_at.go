@@ -82,7 +82,7 @@ func rejectATPreparedMultiSQL(dbType types.DBType, query string) error {
 }
 
 func (c *ATConn) Prepare(query string) (driver.Stmt, error) {
-	if c.invalid {
+	if c.invalid.Load() {
 		return nil, driver.ErrBadConn
 	}
 	if err := rejectATPreparedMultiSQL(c.dbType, query); err != nil {
@@ -94,7 +94,7 @@ func (c *ATConn) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *ATConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	if c.invalid {
+	if c.invalid.Load() {
 		return nil, driver.ErrBadConn
 	}
 	if err := rejectATPreparedMultiSQL(c.dbType, query); err != nil {
@@ -171,7 +171,7 @@ func (c *ATConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 }
 
 func (c *ATConn) beginTx(ctx context.Context, opts driver.TxOptions, begin func() (driver.Tx, error)) (driver.Tx, error) {
-	if c.invalid {
+	if c.invalid.Load() {
 		return nil, driver.ErrBadConn
 	}
 	if !c.autoCommit {
@@ -198,7 +198,7 @@ func (c *ATConn) beginTx(ctx context.Context, opts driver.TxOptions, begin func(
 }
 
 func (c *ATConn) validateATExecutionContext(ctx context.Context) error {
-	if c.invalid {
+	if c.invalid.Load() {
 		return driver.ErrBadConn
 	}
 	if c.autoCommit || !tm.IsGlobalTx(ctx) {

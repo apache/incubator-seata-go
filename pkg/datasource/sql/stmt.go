@@ -87,6 +87,9 @@ func isPlainSelectForUpdate(parsed *types.ParseContext) bool {
 // Drivers must ensure all network calls made by Close
 // do not block indefinitely (e.g. apply a timeout).
 func (s *Stmt) Close() error {
+	if s.conn != nil && s.conn.xaConn != nil {
+		return s.conn.xaConn.closeStatement(s.stmt)
+	}
 	s.txCtx = nil
 	return s.stmt.Close()
 }
@@ -109,6 +112,9 @@ func (s *Stmt) NumInput() int {
 //
 // Deprecated: Drivers should implement StmtQueryContext instead (or additionally).
 func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
+	if err := s.conn.beforeSQL(s.query); err != nil {
+		return nil, err
+	}
 	if s.atConn != nil {
 		return s.QueryContext(context.Background(), util.ValueToNamedValue(args))
 	}
@@ -139,6 +145,9 @@ func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
 // QueryContext executes a query that may return rows, such as a  SELECT.
 // QueryContext must honor the context timeout and return when it is canceled.
 func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if err := s.conn.beforeSQL(s.query); err != nil {
+		return nil, err
+	}
 	if s.atConn != nil {
 		ret, err := s.executeAT(ctx, args, true, func(ctx context.Context, _ string, args []driver.NamedValue) (types.ExecResult, error) {
 			rows, err := util.CtxDriverStmtQuery(ctx, s.stmt, args)
@@ -185,6 +194,9 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 //
 // Deprecated: Drivers should implement StmtExecContext instead (or additionally).
 func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
+	if err := s.conn.beforeSQL(s.query); err != nil {
+		return nil, err
+	}
 	if s.atConn != nil {
 		return s.ExecContext(context.Background(), util.ValueToNamedValue(args))
 	}
@@ -217,6 +229,9 @@ func (s *Stmt) Exec(args []driver.Value) (driver.Result, error) {
 //
 // ExecContext must honor the context timeout and return when it is canceled.
 func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := s.conn.beforeSQL(s.query); err != nil {
+		return nil, err
+	}
 	if s.atConn != nil {
 		ret, err := s.executeAT(ctx, args, false, func(ctx context.Context, _ string, args []driver.NamedValue) (types.ExecResult, error) {
 			result, err := util.CtxDriverStmtExec(ctx, s.stmt, args)
