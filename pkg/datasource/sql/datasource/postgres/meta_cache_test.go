@@ -88,6 +88,26 @@ func TestNewTableMetaInstance(t *testing.T) {
 	assert.Equal(t, db, cache.db)
 }
 
+func TestTableMetaCache_Destroy(t *testing.T) {
+	db, _, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for name, cache := range map[string]*TableMetaCache{
+		"nil":                   nil,
+		"zero value":            {},
+		"partially initialized": {db: db},
+		"initialized":           NewTableMetaInstance(db, "public"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NoError(t, cache.Destroy())
+			assert.NoError(t, cache.Destroy())
+		})
+	}
+}
+
 func TestTableMetaCache_GetTableMeta_EmptyTableName(t *testing.T) {
 	db, _, err := sqlmock.New()
 	if err != nil {
