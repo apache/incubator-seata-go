@@ -411,7 +411,7 @@ func (g *SessionManager) getXid(msg interface{}) string {
 	// literal string "<invalid Value>", which then became the hash key for
 	// every request. An empty result now degrades to a per-request random key.
 	msgValue := reflect.ValueOf(msg)
-	if msgValue.Kind() == reflect.Ptr {
+	if msgValue.Kind() == reflect.Pointer {
 		if msgValue.IsNil() {
 			return ""
 		}
