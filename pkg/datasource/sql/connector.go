@@ -28,7 +28,7 @@ import (
 
 type seataATConnector struct {
 	*seataConnector
-	driverName string
+	transType types.TransactionMode
 }
 
 func (c *seataATConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -45,7 +45,9 @@ func (c *seataATConnector) Connect(ctx context.Context) (driver.Conn, error) {
 }
 
 func (c *seataATConnector) Driver() driver.Driver {
-	return &seataATDriver{name: c.driverName}
+	return &seataATDriver{
+		seataDriver: c.seataConnector.Driver().(*seataDriver),
+	}
 }
 
 type seataXAConnector struct {

@@ -112,8 +112,5 @@ func (c *TableMetaCache) GetTableMeta(ctx context.Context, key types.TableMetaKe
 }
 
 func (c *TableMetaCache) Destroy() error {
-	if c == nil || c.tableMetaCache == nil {
-		return nil
-	}
-	return c.tableMetaCache.Destroy()
+	return nil
 }
