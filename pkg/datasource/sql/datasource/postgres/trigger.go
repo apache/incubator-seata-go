@@ -84,9 +84,6 @@ func (p *postgresTrigger) LoadAll(ctx context.Context, conn *sql.Conn, keys ...t
 	tableMetas := make(map[types.TableMetaKey]types.TableMeta, len(keys))
 	for _, key := range keys {
 		tableMeta, err := p.LoadOne(ctx, key, conn)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		if err != nil {
 			continue
 		}
@@ -114,7 +111,7 @@ func (p *postgresTrigger) getColumnMetas(ctx context.Context, key types.TableMet
 	}
 	defer stmt.Close()
 
-	rows, err := stmt.QueryContext(ctx, key.Schema, key.TableName)
+	rows, err := stmt.Query(key.Schema, key.TableName)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +197,7 @@ func (p *postgresTrigger) getIndexes(ctx context.Context, key types.TableMetaKey
 	}
 	defer stmt.Close()
 
-	rows, err := stmt.QueryContext(ctx, key.Schema, key.TableName)
+	rows, err := stmt.Query(key.Schema, key.TableName)
 	if err != nil {
 		return nil, err
 	}

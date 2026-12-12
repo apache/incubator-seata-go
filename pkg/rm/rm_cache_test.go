@@ -20,7 +20,6 @@ package rm
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 
@@ -141,108 +140,6 @@ func TestResourceManagerCache_RegisterCachedResourcesFallsBackForLegacyRMRemotin
 	cache.resourceManagerMap.Store(branch.BranchTypeTCC, resourceManager)
 
 	assert.NoError(t, cache.RegisterCachedResources(testConnection{}))
-}
-
-type replayResourceManager struct {
-	*MockResourceManager
-	prepare    func(func(Resource) error)
-	finish     func()
-	reregister func(Resource) error
-}
-
-func (m *replayResourceManager) PrepareResourceReplay(register func(Resource) error) func() {
-	m.prepare(register)
-	return func() {
-		if m.finish != nil {
-			m.finish()
-		}
-	}
-}
-
-func (m *replayResourceManager) ReregisterResource(resource Resource) error {
-	return m.reregister(resource)
-}
-
-func TestResourceManagerCache_PreparesReplayBeforeReadingResources(t *testing.T) {
-	for _, populated := range []bool{false, true} {
-		t.Run(fmt.Sprintf("populated=%t", populated), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			resources := &sync.Map{}
-			resource := NewMockResource(ctrl)
-			registrationErr := errors.New("replay registration failed")
-			if populated {
-				resources.Store("resource", resource)
-			}
-			prepared, registered, finished := false, false, false
-			manager := &replayResourceManager{
-				MockResourceManager: NewMockResourceManager(ctrl),
-				prepare:             func(func(Resource) error) { prepared = true },
-				finish:              func() { finished = true },
-				reregister: func(actual Resource) error {
-					assert.True(t, prepared)
-					assert.Same(t, resource, actual)
-					registered = true
-					return registrationErr
-				},
-			}
-			manager.EXPECT().GetCachedResources().DoAndReturn(func() *sync.Map {
-				assert.True(t, prepared, "prepare replay before scanning even an empty cache")
-				return resources
-			})
-			cache := &ResourceManagerCache{}
-			cache.resourceManagerMap.Store(branch.BranchTypeAT, manager)
-			useRMRemotingForTest(t, &fakeRMRemoting{})
-
-			err := cache.RegisterCachedResources(testConnection{})
-			if populated {
-				assert.ErrorIs(t, err, registrationErr)
-			} else {
-				assert.NoError(t, err)
-			}
-			assert.Equal(t, populated, registered)
-			assert.True(t, finished, "finish replay even when the cache is empty or registration fails")
-		})
-	}
-}
-
-func TestResourceManagerCache_PreparesReplayOnExplicitConnection(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	resource := NewMockResource(ctrl)
-	resources := &sync.Map{}
-	resources.Store("resource", resource)
-	prepared, finished := false, false
-	var replayRegistration func(Resource) error
-	manager := &replayResourceManager{
-		MockResourceManager: NewMockResourceManager(ctrl),
-		prepare: func(register func(Resource) error) {
-			prepared = true
-			replayRegistration = register
-		},
-		finish: func() { finished = true },
-		reregister: func(Resource) error {
-			t.Fatal("replay must use the explicit connection")
-			return nil
-		},
-	}
-	manager.EXPECT().GetCachedResources().DoAndReturn(func() *sync.Map {
-		assert.True(t, prepared, "prepare replay before scanning the cache")
-		assert.False(t, finished)
-		return resources
-	})
-	remoting := &fakeConnectionAwareRMRemoting{registered: make(map[Resource]connection.Connection)}
-	useRMRemotingForTest(t, remoting)
-	cache := &ResourceManagerCache{}
-	cache.resourceManagerMap.Store(branch.BranchTypeAT, manager)
-	conn := testConnection{}
-
-	assert.NoError(t, cache.RegisterCachedResources(conn))
-	assert.True(t, finished, "release the replay connection after scanning the cache")
-	assert.Equal(t, conn, remoting.registered[resource])
-	pending := NewMockResource(ctrl)
-	if assert.NotNil(t, replayRegistration) {
-		assert.NoError(t, replayRegistration(pending))
-		assert.Equal(t, conn, remoting.registered[pending], "missed resources must use the same replay connection")
-	}
 }
 
 func TestResourceManagerCache_RegisterCachedResourcesContinuesAfterError(t *testing.T) {

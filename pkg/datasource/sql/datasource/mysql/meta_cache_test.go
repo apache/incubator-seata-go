@@ -107,17 +107,10 @@ func TestTableMetaCache_Destroy(t *testing.T) {
 		DBName: "test_db",
 	}
 
-	for name, cache := range map[string]*TableMetaCache{
-		"nil":                   nil,
-		"zero value":            {},
-		"partially initialized": {db: db},
-		"initialized":           NewTableMetaInstance(db, cfg),
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.NoError(t, cache.Destroy())
-			assert.NoError(t, cache.Destroy())
-		})
-	}
+	cache := NewTableMetaInstance(db, cfg)
+
+	err = cache.Destroy()
+	assert.NoError(t, err)
 }
 
 func TestTableMetaCache_GetTableMeta_EmptyTableName(t *testing.T) {

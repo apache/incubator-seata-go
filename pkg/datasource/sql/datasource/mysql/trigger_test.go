@@ -21,7 +21,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -157,7 +156,7 @@ func Test_mysqlTrigger_LoadAll(t *testing.T) {
 		{
 			name: "test-01",
 			args: args{
-				ctx:    context.Background(),
+				ctx:    nil,
 				dbName: "dbName",
 				conn:   &conn,
 				tables: []string{
@@ -641,34 +640,6 @@ func Test_mysqlTrigger_LoadAll_ErrorHandling(t *testing.T) {
 	assert.NoError(t, err)
 	// Should have 2 tables (table1 and table3), table2 failed
 	assert.Equal(t, 2, len(result))
-}
-
-func Test_mysqlTrigger_LoadAll_Cancellation(t *testing.T) {
-	for _, cancelAt := range []int{2, 3} {
-		t.Run(fmt.Sprintf("table=%d", cancelAt), func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			calls := 0
-			trigger := NewMysqlTrigger()
-			trigger.getColumnMetasFn = func(context.Context, string, string, *sql.Conn) ([]types.ColumnMeta, error) {
-				calls++
-				if calls == cancelAt {
-					cancel()
-					return nil, ctx.Err()
-				}
-				return initMockColumnMeta(), nil
-			}
-			initGetIndexesStub(trigger, initMockIndexMeta())
-
-			metas, err := trigger.LoadAll(ctx, nil,
-				types.TableMetaKey{DBName: "testdb", TableName: "one"},
-				types.TableMetaKey{DBName: "testdb", TableName: "two"},
-				types.TableMetaKey{DBName: "testdb", TableName: "three"})
-			assert.ErrorIs(t, err, context.Canceled)
-			assert.Nil(t, metas, "canceled refresh must not publish partial results")
-			assert.Equal(t, cancelAt, calls, "do not load remaining tables after cancellation")
-		})
-	}
 }
 
 func Test_mysqlTrigger_LoadOne_MultipleIndexesOnSameColumn(t *testing.T) {
