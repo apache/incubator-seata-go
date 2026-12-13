@@ -356,3 +356,155 @@ func TestGettyGlobalTransactionRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
+	successResp := func(status message.GlobalStatus) message.GlobalReportResponse {
+		return message.GlobalReportResponse{
+			AbstractGlobalEndResponse: message.AbstractGlobalEndResponse{
+				AbstractTransactionResponse: message.AbstractTransactionResponse{
+					AbstractResultMessage: message.AbstractResultMessage{ResultCode: message.ResultCodeSuccess},
+				},
+				GlobalStatus: status,
+			},
+		}
+	}
+	gts := []struct {
+		name          string
+		gtx           tm.GlobalTransaction
+		wantErrString string
+		wantCalls     int
+		wantStatus    message.GlobalStatus
+		send          remotingClientFunc
+	}{
+		{
+			name: "empty xid",
+			gtx: tm.GlobalTransaction{
+				TxName: "DefaultTx",
+				TxRole: tm.Launcher,
+			},
+			wantErrString: "GlobalReport xid should not be empty",
+		},
+		{
+			name: "transport error",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			wantErrString: "mock report error",
+			wantCalls:     1,
+			send: func(msg interface{}) (interface{}, error) {
+				return nil, errors.New("mock report error")
+			},
+		},
+		{
+			name: "empty response",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			wantErrString: "unexpected global report response type",
+			wantCalls:     1,
+			send: func(msg interface{}) (interface{}, error) {
+				return nil, nil
+			},
+		},
+		{
+			name: "wrong response type",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			wantErrString: "unexpected global report response type",
+			wantCalls:     1,
+			send: func(msg interface{}) (interface{}, error) {
+				return message.GlobalCommitResponse{}, nil
+			},
+		},
+		{
+			name: "rejected by TC",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			wantErrString: "global report was not accepted by the TC: mock rejected",
+			wantCalls:     1,
+			send: func(msg interface{}) (interface{}, error) {
+				return message.GlobalReportResponse{
+					AbstractGlobalEndResponse: message.AbstractGlobalEndResponse{
+						AbstractTransactionResponse: message.AbstractTransactionResponse{
+							AbstractResultMessage: message.AbstractResultMessage{
+								ResultCode: message.ResultCodeFailed,
+								Msg:        "mock rejected",
+							},
+						},
+					},
+				}, nil
+			},
+		},
+		{
+			name: "success committed",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			wantCalls:  1,
+			wantStatus: message.GlobalStatusCommitted,
+			send: func(msg interface{}) (interface{}, error) {
+				return successResp(message.GlobalStatusCommitted), nil
+			},
+		},
+		{
+			name: "success finished",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusFinished,
+			},
+			wantCalls:  1,
+			wantStatus: message.GlobalStatusFinished,
+			send: func(msg interface{}) (interface{}, error) {
+				return successResp(message.GlobalStatusFinished), nil
+			},
+		},
+	}
+	for _, v := range gts {
+		t.Run(v.name, func(t *testing.T) {
+			calls := 0
+			var send remotingClientFunc
+			if v.send != nil {
+				send = func(msg interface{}) (interface{}, error) {
+					calls++
+					req, ok := msg.(message.GlobalReportRequest)
+					require.True(t, ok)
+					assert.Equal(t, v.gtx.Xid, req.Xid)
+					assert.Equal(t, v.gtx.TxStatus, req.GlobalStatus)
+					return v.send(msg)
+				}
+			}
+			manager := newGettyManager(t, send)
+			got, err := manager.GlobalReport(context.Background(), &v.gtx)
+			assert.Equal(t, v.wantCalls, calls)
+			if v.wantErrString != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), v.wantErrString)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			resp, ok := got.(message.GlobalReportResponse)
+			require.True(t, ok)
+			assert.Equal(t, v.wantStatus, resp.GlobalStatus)
+		})
+	}
+}
