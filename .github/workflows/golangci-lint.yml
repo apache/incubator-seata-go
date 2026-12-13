@@ -55,16 +55,38 @@ jobs:
     steps:
       - name: "checkout ${{ github.ref }}"
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: "set up go"
         uses: actions/setup-go@v5
         with:
-          go-version: 1.20.14
+          go-version: "1.27.x"
           cache: true
 
-      - name: "golang ci lint"
-        uses: golangci/golangci-lint-action@v3.1.0
-        with:
-          version: v1.51.0
-          args: --timeout=10m
-          skip-pkg-cache: true
+      - name: "check gofmt"
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted=$(git ls-files -z '*.go' | xargs -0 -r gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            echo "The following Go files are not formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: "install golangci-lint"
+        env:
+          GOBIN: ${{ runner.temp }}/go-tools/bin
+        run: |
+          mkdir -p "$GOBIN"
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          echo "$GOBIN" >> "$GITHUB_PATH"
+
+      - name: "golang ci lint pull request"
+        if: ${{ github.event_name == 'pull_request' }}
+        run: golangci-lint run --timeout=10m --new-from-rev="${{ github.event.pull_request.base.sha }}"
+
+      - name: "golang ci lint push"
+        if: ${{ github.event_name == 'push' }}
+        run: golangci-lint run --timeout=10m --new-from-rev="${{ github.event.before }}"

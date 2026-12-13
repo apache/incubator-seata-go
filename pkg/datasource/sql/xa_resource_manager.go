@@ -149,23 +149,23 @@ func (xaManager *XAResourceManager) xaIDBuilder(xid string, branchId uint64) XAX
 func (xaManager *XAResourceManager) finishBranch(ctx context.Context, xaID XAXid, branchResource rm.BranchResource) (*XAConn, error) {
 	resource, ok := xaManager.resourceCache.Load(branchResource.ResourceId)
 	if !ok {
-		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
+		err := fmt.Errorf("unknown resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
+		log.Error(err)
 		return nil, err
 	}
 
 	dbResource, ok := resource.(*DBResource)
 	if !ok {
-		err := fmt.Errorf("unknow resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
+		err := fmt.Errorf("unknown resource for finish xa branch, resourceId: %s", branchResource.ResourceId)
+		log.Error(err)
 		return nil, err
 	}
 
 	connectionProxyXA, err := dbResource.ConnectionForXA(ctx, xaID)
 	if err != nil {
-		err := fmt.Errorf("get connection for finish xa branch, resourceId: %s", branchResource.ResourceId)
-		log.Errorf(err.Error())
-		return nil, err
+		wrappedErr := fmt.Errorf("get connection for finish xa branch, resourceId: %s: %w", branchResource.ResourceId, err)
+		log.Error(wrappedErr)
+		return nil, wrappedErr
 	}
 
 	return connectionProxyXA, nil
