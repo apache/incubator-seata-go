@@ -515,7 +515,7 @@ func (aw *AsyncWorker) cleanResourceUndoLogs(ctx context.Context, resID string, 
 	}
 
 	res, ok := val.(*DBResource)
-	if !ok || res == nil || res.db == nil {
+	if !ok || res == nil || res.db == nil || res.undoLogMgr == nil {
 		return phaseCtxs
 	}
 	conn, err := res.db.Conn(ctx)
@@ -523,11 +523,6 @@ func (aw *AsyncWorker) cleanResourceUndoLogs(ctx context.Context, resID string, 
 		return phaseCtxs
 	}
 	defer conn.Close()
-
-	undoMgr, err := undo.GetUndoLogManager(res.dbType)
-	if err != nil {
-		return phaseCtxs
-	}
 
 	var failed []phaseTwoContext
 	for start := 0; start < len(phaseCtxs); start += undoLogDeleteBatchSize {
@@ -539,7 +534,7 @@ func (aw *AsyncWorker) cleanResourceUndoLogs(ctx context.Context, resID string, 
 			end = len(phaseCtxs)
 		}
 		batch := phaseCtxs[start:end]
-		if err := deleteUndoLogBatch(ctx, undoMgr, conn, batch); err != nil {
+		if err := deleteUndoLogBatch(ctx, res.undoLogMgr, conn, batch); err != nil {
 			if errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
 				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 				return append(failed, phaseCtxs[start:]...)

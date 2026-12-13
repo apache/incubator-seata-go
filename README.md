@@ -116,6 +116,8 @@ also contains release notes and may include release candidates.
 A newer tag or a pre-release entry does not identify the latest stable release.
 Release candidates (RCs) are for developer testing and voting, not approved Apache releases.
 
+[Unreleased changelog in English and Chinese](https://github.com/apache/incubator-seata-go/issues?q=is%3Aissue+is%3Aopen+author%3Aapp%2Fgithub-actions+in%3Atitle+%22Unreleased+changelog%22)
+
 
 ## Documentation
 

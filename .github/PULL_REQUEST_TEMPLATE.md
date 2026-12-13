@@ -19,8 +19,6 @@ limitations under the License.
 -->
 <!-- Please make sure you have read and understood the contributing guidelines -->
 
-- [ ] I have registered the PR [changes](https://github.com/apache/incubator-seata-go/tree/master/changes).
-
 **What this PR does**:
 
 **Which issue(s) this PR fixes**:
@@ -38,11 +36,15 @@ Fixes #
 **Does this PR introduce a user-facing change?**:
 
 <!--
-If no, just write "NONE" in the release-note block below.
-If yes, a release note is required:
-Enter your extended release note in the block below. If the PR requires additional action from users switching to the new release, include the string "action required".
+For a user-facing change, choose one type (feature, bugfix, optimize, test, docs)
+and write one line of plain text in each language. If upgrading requires user action,
+include "action required" in the English note and explain the step in both languages.
+For a change without a release note, replace all three lines with NONE.
+CI publishes these notes after merge. PRs that change files under changes/ are blocked.
 -->
 
 ```release-note
-
+type:
+en:
+zh:
 ```

@@ -134,7 +134,7 @@ git config --get user.name
 git config --get user.email
 ```
 
-* when submitting pr, please add a brief description of the current changes to the dev.md file under the 'changes/' folder
+* Fill in the PR template's `release-note` block with a type and one line each in English (`en`) and Chinese (`zh`), or enter `NONE` for changes without a release note. PRs that modify `changes/` cannot merge.
 
 
 In addition, in the code change part, we suggest that all contributors should read the [code style of seata-go](#code-style).
@@ -153,6 +153,9 @@ sh goimports.sh
 ### PR Description
 
 PR is the only way to make change to seata-go project files. To help reviewers better get your purpose, PR description could not be too detailed. We encourage contributors to follow the [PR template](./.github/PULL_REQUEST_TEMPLATE.md) to finish the pull request.
+
+After a merge to `master`, CI updates the pinned **Unreleased changelog** issue and uploads `dev.md` and `dev_zh.md` together. Notes start when the workflow is enabled and cover PRs since the latest published non-prerelease GitHub release. Earlier handwritten notes remain in [changes/](./changes/).
+To correct an entry, edit its merged PR's release note and rerun **Unreleased changelog** on `master`.
 
 ## Test case contribution
 

@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 )
@@ -44,7 +45,9 @@ func addCleanupTestResource(t *testing.T, manager *ATSourceManager, resourceID s
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	manager.resourceCache.Store(resourceID, &DBResource{dbType: types.DBTypeMySQL, db: db})
+	undoMgr, err := undo.GetUndoLogManager(types.DBTypeMySQL)
+	require.NoError(t, err)
+	manager.resourceCache.Store(resourceID, &DBResource{dbType: types.DBTypeMySQL, db: db, undoLogMgr: undoMgr})
 	return mock
 }
 
@@ -674,7 +677,12 @@ func TestAsyncWorker_RetriesResourceSetupFailures(t *testing.T) {
 				require.NoError(t, db.Close())
 			}
 			manager := &ATSourceManager{}
-			manager.resourceCache.Store("resource", &DBResource{dbType: tt.dbType, db: db})
+			resource := &DBResource{dbType: tt.dbType, db: db}
+			if tt.closedDB {
+				resource.undoLogMgr, err = undo.GetUndoLogManager(tt.dbType)
+				require.NoError(t, err)
+			}
+			manager.resourceCache.Store("resource", resource)
 			worker := &AsyncWorker{resourceMgr: manager}
 			branches := []phaseTwoContext{{Xid: "xid", BranchID: 1, ResourceID: "resource"}}
 
@@ -682,4 +690,42 @@ func TestAsyncWorker_RetriesResourceSetupFailures(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+type deleteUndoManager struct {
+	undo.UndoLogManager
+	query string
+}
+
+func (m *deleteUndoManager) BatchDeleteUndoLogContext(ctx context.Context, xids []string, branchIDs []int64, conn *sql.Conn) error {
+	_, err := conn.ExecContext(ctx, m.query, xids[0], branchIDs[0])
+	return err
+}
+
+func TestAsyncWorkerUsesResourceUndoManagerAndRetriesDeletion(t *testing.T) {
+	manager := &ATSourceManager{}
+	worker := &AsyncWorker{resourceMgr: manager}
+	addResource := func(id, query string) sqlmock.Sqlmock {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		manager.resourceCache.Store(id, &DBResource{
+			db: db, dbType: types.DBTypeMySQL, undoLogMgr: &deleteUndoManager{query: query},
+		})
+		return mock
+	}
+	mockA := addResource("a", "DELETE FROM undo_a")
+	mockB := addResource("b", "DELETE FROM undo_b")
+	a := phaseTwoContext{ResourceID: "a", Xid: "xid-a", BranchID: 1}
+	b := phaseTwoContext{ResourceID: "b", Xid: "xid-b", BranchID: 2}
+	mockA.ExpectExec("DELETE FROM undo_a").WithArgs(a.Xid, a.BranchID).WillReturnError(errors.New("delete failed"))
+	mockB.ExpectExec("DELETE FROM undo_b").WithArgs(b.Xid, b.BranchID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mockA.ExpectExec("DELETE FROM undo_a").WithArgs(a.Xid, a.BranchID).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	require.Equal(t, []phaseTwoContext{a}, worker.cleanResourceUndoLogs(context.Background(), a.ResourceID, []phaseTwoContext{a}))
+	require.Empty(t, worker.cleanResourceUndoLogs(context.Background(), b.ResourceID, []phaseTwoContext{b}))
+	require.Empty(t, worker.cleanResourceUndoLogs(context.Background(), a.ResourceID, []phaseTwoContext{a}))
+	require.NoError(t, mockA.ExpectationsWereMet())
+	require.NoError(t, mockB.ExpectationsWereMet())
 }

@@ -135,7 +135,7 @@ git config --get user.name
 git config --get user.email
 ```
 
-* 提交pr时，请在'changes/'文件夹下的dev.md文件中添加当前更改的简要说明
+* 在 PR 模板的 `release-note` 中填写分类、一行英文说明（`en`）和一行中文说明（`zh`）。无需发布说明时填写 `NONE`。修改 `changes/` 下文件的 PR 将被禁止合并。
 
 
 另外，在代码变更部分，我们建议所有贡献者阅读 seata-go 的 [代码风格](#代码风格)。
@@ -154,6 +154,9 @@ sh goimports.sh
 ### PR说明
 
 PR 是更改 seata-go 项目文件的唯一方法。为了帮助审查人更好地理解你的目的，PR 描述不能太详细。我们鼓励贡献者遵循 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md) 来完成拉取请求。
+
+合并到 `master` 后，CI 会更新置顶的 **Unreleased changelog** Issue，并提供 `dev.md` 和 `dev_zh.md` 下载。自动记录从工作流启用后开始，收录最近一次非预发布的 GitHub Release 之后合入的 PR。原有手写日志保存在 [changes/](./changes/)。
+如需更正条目，可以编辑对应已合并 PR 的发布说明，再在 `master` 上重新运行 **Unreleased changelog**。
 
 ## 测试用例贡献
 
