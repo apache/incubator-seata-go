@@ -23,11 +23,13 @@ import (
 	"io"
 	"testing"
 
-	"github.com/arana-db/parser/ast"
-	"github.com/arana-db/parser/model"
-	"github.com/arana-db/parser/test_driver"
 	"github.com/golang/mock/gomock"
+	aparser "github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/model"
+	"github.com/pingcap/tidb/pkg/parser/test_driver"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
@@ -1632,4 +1634,43 @@ func (r *autoIncrementStepRows) Next(dest []driver.Value) error {
 	dest[0] = "auto_increment_increment"
 	dest[1] = r.value
 	return nil
+}
+
+func TestParsePkValuesFromStatement_ErrorAndDuplicateOrderGuard(t *testing.T) {
+	meta := types.TableMeta{
+		TableName:   "user",
+		ColumnNames: []string{"id", "name"},
+		Columns: map[string]types.ColumnMeta{
+			"id":   {ColumnName: "id"},
+			"name": {ColumnName: "name"},
+		},
+		Indexs: map[string]types.IndexMeta{
+			"PRIMARY": {
+				IType:      types.IndexTypePrimaryKey,
+				ColumnName: "id",
+				Columns:    []types.ColumnMeta{{ColumnName: "id"}},
+			},
+		},
+	}
+	executor := &insertExecutor{}
+	namedArgs := util.ValueToNamedValue([]driver.Value{int64(1), "alice"})
+
+	t.Run("missing marker order fails closed", func(t *testing.T) {
+		parseCtx, err := parser.DoParser("INSERT INTO user (id, name) VALUES (?, ?)")
+		require.NoError(t, err)
+		parseCtx.InsertStmt.Lists[0][0] = &orderlessParamMarkerForTest{ValueExpr: ast.NewValueExpr(1, "", "")}
+
+		_, err = executor.parsePkValuesFromStatement(parseCtx.InsertStmt, meta, namedArgs)
+		assert.ErrorContains(t, err, "param marker order missing")
+	})
+
+	t.Run("uninitialized duplicate marker order fails closed", func(t *testing.T) {
+		stmt, err := aparser.New().ParseOneStmt("INSERT INTO user (id, name) VALUES (?, ?)", "", "")
+		require.NoError(t, err)
+		insStmt, ok := stmt.(*ast.InsertStmt)
+		require.True(t, ok)
+
+		_, err = executor.parsePkValuesFromStatement(insStmt, meta, namedArgs)
+		assert.ErrorContains(t, err, "duplicate insert parameter index 0")
+	})
 }

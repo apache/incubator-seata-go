@@ -18,16 +18,15 @@
 package at
 
 import (
-	"bytes"
 	"context"
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"reflect"
+	"strings"
 	"time"
 
-	"github.com/arana-db/parser/ast"
-	"github.com/arana-db/parser/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/model"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
@@ -38,6 +37,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/util/backoff"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
+	"seata.apache.org/seata-go/v2/pkg/util/reflectx"
 )
 
 var (
@@ -290,9 +290,13 @@ func (s *selectForUpdateExecutor) buildSelectPKSQL(stmt *ast.SelectStmt, meta *t
 	return sql, nil
 }
 
+// the string as local key. the local key example(multi pk): "t_user:1_a,2_b"
 func (s *selectForUpdateExecutor) buildLockKey(rows driver.Rows, meta *types.TableMeta) (string, error) {
-	var lockKeys bytes.Buffer
+	var lockKeys strings.Builder
 	columnNames := meta.GetPrimaryKeyOnlyName()
+	if len(columnNames) == 0 {
+		return "", nil
+	}
 	sqlRows := util.NewScanRows(rows)
 	for sqlRows.Next() {
 		values := s.GetScanSlice(columnNames, meta)
@@ -309,16 +313,10 @@ func (s *selectForUpdateExecutor) buildLockKey(rows driver.Rows, meta *types.Tab
 			if i > 0 {
 				lockKeys.WriteByte('_')
 			}
-			// Nullable scan destinations expose their underlying value via Value.
-			ty := reflect.TypeOf(value)
-			if method, ok := ty.MethodByName("Value"); ok {
-				result := method.Func.Call([]reflect.Value{reflect.ValueOf(value)})
-				if result[1].IsNil() {
-					lockKeys.WriteString(result[0].Elem().String())
-				}
-				continue
+			actualVal := getSqlNullValue(reflectx.GetElemDataValue(value))
+			if actualVal != nil {
+				fmt.Fprintf(&lockKeys, "%v", actualVal)
 			}
-			fmt.Fprint(&lockKeys, reflect.ValueOf(value).Elem())
 		}
 	}
 	if err := sqlRows.Err(); err != nil {

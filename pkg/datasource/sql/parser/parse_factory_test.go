@@ -25,18 +25,19 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	aparser "github.com/arana-db/parser"
-	"github.com/arana-db/parser/ast"
-	"github.com/arana-db/parser/format"
+	aparser "github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 
 	"seata.apache.org/seata-go/v2/pkg/util/bytes"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource/postgres"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 
-	_ "github.com/arana-db/parser/test_driver"
+	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
 
 func TestDoParser(t *testing.T) {
@@ -607,4 +608,312 @@ func TestK(t *testing.T) {
 	stmt[0].Restore(cc)
 
 	fmt.Println(stmt)
+}
+
+func TestAssignParamMarkerOrders(t *testing.T) {
+	rawSQL := "update t set name = ?, age = ? where id = ? and status in (?, ?)"
+	p := aparser.New()
+	stmtNodes, _, err := p.Parse(rawSQL, "", "")
+	assert.NoError(t, err)
+
+	assignParamMarkerOrders(stmtNodes)
+
+	assertParamMarkerOrders(t, rawSQL, stmtNodes, []int{0, 1, 2, 3, 4})
+}
+
+func TestDoParserAssignsParamMarkerOrders(t *testing.T) {
+	rawSQL := "update t set name = ? where id = ?; delete from t where status = ? and age between ? and ?"
+	parseCtx, err := DoParser(rawSQL)
+	assert.NoError(t, err)
+	assert.Len(t, parseCtx.MultiStmt, 2)
+
+	assertParamMarkerOrders(t, rawSQL, []ast.StmtNode{
+		parseCtx.MultiStmt[0].UpdateStmt,
+		parseCtx.MultiStmt[1].DeleteStmt,
+	}, []int{0, 1, 2, 3, 4})
+}
+
+func assertParamMarkerOrders(t *testing.T, rawSQL string, stmtNodes []ast.StmtNode, expected []int) {
+	t.Helper()
+
+	expectedOffsets := make([]int, 0, len(expected))
+	for idx := strings.IndexByte(rawSQL, '?'); idx >= 0; {
+		expectedOffsets = append(expectedOffsets, idx)
+		next := strings.IndexByte(rawSQL[idx+1:], '?')
+		if next < 0 {
+			break
+		}
+		idx += 1 + next
+	}
+	require.Len(t, expectedOffsets, len(expected))
+
+	var collected []ast.ParamMarkerExpr
+	collector := &testParamMarkerCollector{
+		onMarker: func(m ast.ParamMarkerExpr) {
+			collected = append(collected, m)
+		},
+	}
+	for _, node := range stmtNodes {
+		node.Accept(collector)
+	}
+	require.Len(t, collected, len(expected))
+
+	byOrder := make([]ast.ParamMarkerExpr, len(expected))
+	seen := make([]bool, len(expected))
+	for _, m := range collected {
+		order, ok := GetParamMarkerOrder(m)
+		require.True(t, ok, "GetParamMarkerOrder must return ok == true")
+		require.GreaterOrEqual(t, order, 0)
+		require.Less(t, order, len(expected))
+		require.False(t, seen[order], "duplicate marker order %d", order)
+		seen[order] = true
+		byOrder[order] = m
+	}
+
+	orders := make([]int, len(expected))
+	offsets := make([]int, len(expected))
+	for i, m := range byOrder {
+		order, ok := GetParamMarkerOrder(m)
+		require.True(t, ok)
+		orders[i] = order
+		offsets[i] = getParamMarkerOffset(m)
+		if i > 0 {
+			assert.Greater(t, offsets[i], offsets[i-1], "marker offsets must be strictly increasing by order")
+		}
+	}
+	assert.Equal(t, expected, orders)
+	assert.Equal(t, expectedOffsets, offsets)
+}
+
+func TestAssignParamMarkerOrdersComplex(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		expected []int
+	}{
+		{
+			name:     "IN clause",
+			sql:      "SELECT * FROM t WHERE id IN (?, ?, ?)",
+			expected: []int{0, 1, 2},
+		},
+		{
+			name:     "subquery",
+			sql:      "SELECT * FROM t WHERE id IN (SELECT id FROM t2 WHERE val = ?)",
+			expected: []int{0},
+		},
+		{
+			name:     "subquery with outer",
+			sql:      "SELECT * FROM t WHERE id = ? AND id IN (SELECT id FROM t2 WHERE val = ?)",
+			expected: []int{0, 1},
+		},
+		{
+			name:     "ON DUPLICATE KEY UPDATE",
+			sql:      "INSERT INTO t (a, b) VALUES (?, ?) ON DUPLICATE KEY UPDATE a = VALUES(a), b = ?",
+			expected: []int{0, 1, 2},
+		},
+		{
+			name:     "UPDATE with WHERE and SET",
+			sql:      "UPDATE t SET a = ?, b = ? WHERE c = ? AND d IN (?, ?)",
+			expected: []int{0, 1, 2, 3, 4},
+		},
+		{
+			name:     "BETWEEN",
+			sql:      "SELECT * FROM t WHERE a BETWEEN ? AND ?",
+			expected: []int{0, 1},
+		},
+		{
+			name:     "nested subquery",
+			sql:      "SELECT * FROM t WHERE id = ? AND val IN (SELECT id FROM t2 WHERE x = ? AND y IN (?, ?))",
+			expected: []int{0, 1, 2, 3},
+		},
+		{
+			name:     "multi-statement",
+			sql:      "INSERT INTO t VALUES (?); UPDATE t SET a = ? WHERE b = ?; DELETE FROM t WHERE c = ?",
+			expected: []int{0, 1, 2, 3},
+		},
+		{
+			name:     "JOIN with ON",
+			sql:      "SELECT * FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.a = ? AND t2.b = ?",
+			expected: []int{0, 1},
+		},
+		{
+			name:     "BETWEEN in UPDATE",
+			sql:      "UPDATE t SET a = ? WHERE b BETWEEN ? AND ? OR c = ?",
+			expected: []int{0, 1, 2, 3},
+		},
+		{
+			name:     "INSERT with multiple VALUES",
+			sql:      "INSERT INTO t (a, b, c) VALUES (?, ?, ?), (?, ?, ?)",
+			expected: []int{0, 1, 2, 3, 4, 5},
+		},
+		{
+			name:     "DELETE with complex WHERE",
+			sql:      "DELETE FROM t WHERE (a = ? OR b = ?) AND c IN (?, ?) AND d BETWEEN ? AND ?",
+			expected: []int{0, 1, 2, 3, 4, 5},
+		},
+	}
+
+	p := aparser.New()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmtNodes, _, err := p.Parse(tt.sql, "", "")
+			assert.NoError(t, err)
+			assignParamMarkerOrders(stmtNodes)
+			assertParamMarkerOrders(t, tt.sql, stmtNodes, tt.expected)
+		})
+	}
+}
+
+func TestAssignParamMarkerOrders_EquivalenceMatrix(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		expected []int
+	}{
+		{
+			name:     "Case When Expression",
+			sql:      "SELECT CASE WHEN a = ? THEN ? ELSE ? END FROM t WHERE id = ?",
+			expected: []int{0, 1, 2, 3},
+		},
+		{
+			name:     "Join with multi subqueries and parameters",
+			sql:      "SELECT * FROM (SELECT id, val FROM t1 WHERE a = ?) t1 JOIN (SELECT id FROM t2 WHERE b IN (?, ?)) t2 ON t1.id = t2.id WHERE t1.val > ?",
+			expected: []int{0, 1, 2, 3},
+		},
+		{
+			name:     "Insert On Duplicate Update with Param Marker Values",
+			sql:      "INSERT INTO t (id, name, age) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE age = age + ?, name = ?",
+			expected: []int{0, 1, 2, 3, 4},
+		},
+		{
+			name: "Composite complex SQL with CASE WHEN, LIKE, IN, and subquery",
+			sql: "SELECT CASE WHEN status = ? THEN ? ELSE ? END FROM t " +
+				"WHERE name LIKE ? AND category IN (?, ?) " +
+				"AND id IN (SELECT target_id FROM rel WHERE score > ?)",
+			expected: []int{0, 1, 2, 3, 4, 5, 6},
+		},
+	}
+
+	p := aparser.New()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmtNodes, _, err := p.Parse(tt.sql, "", "")
+			assert.NoError(t, err)
+			assignParamMarkerOrders(stmtNodes)
+			assertParamMarkerOrders(t, tt.sql, stmtNodes, tt.expected)
+		})
+	}
+}
+
+func TestGetParamMarkerOrder_NonMarkerNode(t *testing.T) {
+	order, ok := GetParamMarkerOrder(&ast.TableName{})
+	assert.False(t, ok)
+	assert.Equal(t, 0, order)
+}
+
+func TestParamMarkerExpr_DriverCompatibility(t *testing.T) {
+	assert.NotNil(t, ast.NewParamMarkerExpr)
+
+	offsetVal := 42
+	node := ast.NewParamMarkerExpr(offsetVal)
+	assert.NotNil(t, node)
+
+	extractedOffset := getParamMarkerOffset(node)
+	assert.Equal(t, offsetVal, extractedOffset)
+
+	orderVal := 7
+	node.SetOrder(orderVal)
+
+	extractedOrder, hasOrder := GetParamMarkerOrder(node)
+	assert.True(t, hasOrder)
+	assert.Equal(t, orderVal, extractedOrder)
+
+	sql := "SELECT id, name FROM users WHERE age > ? AND status = ?"
+	ctx, err := DoParser(sql)
+	assert.NoError(t, err)
+	assert.NotNil(t, ctx)
+	assert.NotNil(t, ctx.SelectStmt)
+
+	var parsedOrders []int
+	var parsedOffsets []int
+	visitor := &testParamMarkerCollector{
+		onMarker: func(m ast.ParamMarkerExpr) {
+			o, ok := GetParamMarkerOrder(m)
+			assert.True(t, ok)
+			parsedOrders = append(parsedOrders, o)
+			parsedOffsets = append(parsedOffsets, getParamMarkerOffset(m))
+		},
+	}
+	ctx.SelectStmt.Accept(visitor)
+
+	assert.Equal(t, []int{0, 1}, parsedOrders)
+	assert.Equal(t, 2, len(parsedOffsets))
+	assert.True(t, parsedOffsets[0] < parsedOffsets[1])
+}
+
+type testParamMarkerCollector struct {
+	onMarker func(ast.ParamMarkerExpr)
+}
+
+func (c *testParamMarkerCollector) Enter(n ast.Node) (ast.Node, bool) {
+	if m, ok := n.(ast.ParamMarkerExpr); ok {
+		c.onMarker(m)
+	}
+	return n, false
+}
+
+func (c *testParamMarkerCollector) Leave(n ast.Node) (ast.Node, bool) {
+	return n, true
+}
+
+func TestAssignParamMarkerOrders_LimitOffsetBeforeCount(t *testing.T) {
+	rawSQL := "SELECT * FROM t WHERE a = ? LIMIT ?, ?"
+	ctx, err := DoParser(rawSQL)
+	require.NoError(t, err)
+	require.NotNil(t, ctx.SelectStmt)
+	require.NotNil(t, ctx.SelectStmt.Limit)
+
+	assertParamMarkerOrders(t, rawSQL, []ast.StmtNode{ctx.SelectStmt}, []int{0, 1, 2})
+
+	offsetOrder, offsetOK := GetParamMarkerOrder(ctx.SelectStmt.Limit.Offset)
+	countOrder, countOK := GetParamMarkerOrder(ctx.SelectStmt.Limit.Count)
+	require.True(t, offsetOK)
+	require.True(t, countOK)
+	assert.Equal(t, 1, offsetOrder)
+	assert.Equal(t, 2, countOrder)
+	assert.Less(t, offsetOrder, countOrder)
+}
+
+type orderlessMarkerForTest struct {
+	ast.ValueExpr
+}
+
+func (m *orderlessMarkerForTest) SetOrder(int) {}
+
+func (m *orderlessMarkerForTest) Accept(v ast.Visitor) (ast.Node, bool) {
+	newNode, skipChildren := v.Enter(m)
+	if skipChildren {
+		return newNode, true
+	}
+	return v.Leave(newNode)
+}
+
+func TestTraversalArgs_NilArgsIndexAndMissingOrder(t *testing.T) {
+	ctx, err := DoParser("SELECT * FROM t WHERE id = ?")
+	require.NoError(t, err)
+
+	assert.NotPanics(t, func() {
+		err = TraversalArgs(ctx.SelectStmt, nil)
+	})
+	assert.ErrorContains(t, err, "argsIndex must not be nil")
+
+	err = TraversalArgs(nil, nil)
+	assert.ErrorContains(t, err, "argsIndex must not be nil")
+
+	var indexes []int32
+	require.NoError(t, TraversalArgs(nil, &indexes))
+	assert.Empty(t, indexes)
+
+	err = TraversalArgs(&orderlessMarkerForTest{ValueExpr: ast.NewValueExpr(1, "", "")}, &indexes)
+	assert.ErrorContains(t, err, "param marker order missing")
 }

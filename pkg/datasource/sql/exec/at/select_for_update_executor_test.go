@@ -70,7 +70,7 @@ func TestBuildSelectPKSQL(t *testing.T) {
 
 	selSQL, err := e.buildSelectPKSQL(ctx.SelectStmt, &metaData)
 	assert.Nil(t, err)
-	assert.Equal(t, "SELECT SQL_NO_CACHE id,order_id FROM t_user WHERE age>? FOR UPDATE" == selSQL, true)
+	assert.Equal(t, "SELECT SQL_NO_CACHE id,order_id FROM t_user WHERE age>? FOR UPDATE", selSQL)
 }
 
 func TestBuildSelectPKSQL_PostgreSQL(t *testing.T) {
@@ -304,4 +304,16 @@ func (m *mockRows) Next(dest []driver.Value) error {
 	copy(dest, m.values[0])
 	m.values = m.values[1:]
 	return nil
+}
+
+func TestBuildLockKey_EmptyPrimaryKey(t *testing.T) {
+	e := selectForUpdateExecutor{}
+	metaData := types.TableMeta{
+		TableName: "t_user",
+		Indexs:    map[string]types.IndexMeta{},
+	}
+	rows := &mockRows{}
+	lockKey, err := e.buildLockKey(rows, &metaData)
+	assert.NoError(t, err)
+	assert.Equal(t, "", lockKey)
 }
