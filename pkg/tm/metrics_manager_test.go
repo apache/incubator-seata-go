@@ -313,17 +313,63 @@ func TestMetricsGlobalTransactionManagerConcurrentDuplicateTerminalCalls(t *test
 	require.Equal(t, float64(calls), measurementValueForName(t, registry, "concurrentTerminal", "counter", "committed", metrics.OperationValueCommit))
 }
 
-func TestMetricsGlobalTransactionManagerGlobalReportDelegates(t *testing.T) {
-	want := errors.New("report error")
-	delegate := &metricsManagerStub{
-		report: func(_ context.Context, _ *GlobalTransaction) (interface{}, error) {
-			return "reported", want
-		},
-	}
-	manager := NewMetricsGlobalTransactionManager(delegate, compact.NewRegistry())
-	value, err := manager.GlobalReport(context.Background(), &GlobalTransaction{})
-	require.Equal(t, "reported", value)
-	require.Same(t, want, err)
+func TestMetricsGlobalTransactionManagerGlobalReport(t *testing.T) {
+	t.Run("committed", func(t *testing.T) {
+		registry := compact.NewRegistry()
+		delegate := &metricsManagerStub{
+			report: func(_ context.Context, _ *GlobalTransaction) (interface{}, error) {
+				return "reported", nil
+			},
+		}
+		manager := newMetricsGlobalTransactionManager(delegate, registry, "app", "group")
+		ctx := launcherContext("sagaCommit")
+		require.NoError(t, manager.Begin(ctx, time.Second))
+
+		tx := GetTx(ctx)
+		tx.TxStatus = message.GlobalStatusCommitted
+		value, err := manager.GlobalReport(ctx, tx)
+		require.NoError(t, err)
+		require.Equal(t, "reported", value)
+		require.Equal(t, float64(0), measurementValueForName(t, registry, "sagaCommit", "gauge", "active", ""))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaCommit", "counter", "committed", metrics.OperationValueCommit))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaCommit", "timer", "committed", metrics.OperationValueCommit, metrics.StatisticValueCount))
+	})
+
+	t.Run("rollbacked", func(t *testing.T) {
+		registry := compact.NewRegistry()
+		manager := newMetricsGlobalTransactionManager(&metricsManagerStub{}, registry, "app", "group")
+		ctx := launcherContext("sagaRollback")
+		require.NoError(t, manager.Begin(ctx, time.Second))
+
+		tx := GetTx(ctx)
+		tx.TxStatus = message.GlobalStatusRollbacked
+		_, err := manager.GlobalReport(ctx, tx)
+		require.NoError(t, err)
+		require.Equal(t, float64(0), measurementValueForName(t, registry, "sagaRollback", "gauge", "active", ""))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaRollback", "counter", "rollbacked", metrics.OperationValueRollback))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaRollback", "timer", "rollbacked", metrics.OperationValueRollback, metrics.StatisticValueCount))
+	})
+
+	t.Run("failure", func(t *testing.T) {
+		registry := compact.NewRegistry()
+		want := errors.New("report error")
+		delegate := &metricsManagerStub{
+			report: func(_ context.Context, _ *GlobalTransaction) (interface{}, error) {
+				return nil, want
+			},
+		}
+		manager := newMetricsGlobalTransactionManager(delegate, registry, "app", "group")
+		ctx := launcherContext("sagaFailure")
+		require.NoError(t, manager.Begin(ctx, time.Second))
+
+		tx := GetTx(ctx)
+		tx.TxStatus = message.GlobalStatusRollbacked
+		_, err := manager.GlobalReport(ctx, tx)
+		require.Same(t, want, err)
+		require.Equal(t, float64(0), measurementValueForName(t, registry, "sagaFailure", "gauge", "active", ""))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaFailure", "counter", "failed", metrics.OperationValueRollback))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaFailure", "timer", "failed", metrics.OperationValueRollback, metrics.StatisticValueCount))
+	})
 }
 
 func TestMetricsWithGlobalTxPropagation(t *testing.T) {

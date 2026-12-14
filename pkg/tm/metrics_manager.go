@@ -118,6 +118,17 @@ func (m *metricsGlobalTransactionManager) Rollback(ctx context.Context, tx *Glob
 	return err
 }
 
+func (m *metricsGlobalTransactionManager) GlobalReport(ctx context.Context, tx *GlobalTransaction) (interface{}, error) {
+	started := time.Now()
+	success := false
+	defer func() {
+		m.recordEnd(ctx, tx, reportOperation(tx), time.Since(started), success, false)
+	}()
+	value, err := m.GlobalTransactionManager.GlobalReport(ctx, tx)
+	success = err == nil
+	return value, err
+}
+
 func (m *metricsGlobalTransactionManager) recordEnd(ctx context.Context, tx *GlobalTransaction, operation string, elapsed time.Duration, success, nestedRollback bool) {
 	txmetrics.Observe(func() {
 		name := GetTxName(ctx)
@@ -148,6 +159,25 @@ func (m *metricsGlobalTransactionManager) recordEnd(ctx context.Context, tx *Glo
 		}
 		m.meters.Counter(labels).Add(1)
 	})
+}
+
+func reportOperation(tx *GlobalTransaction) string {
+	if tx == nil {
+		return metrics.OperationValueCommit
+	}
+	switch tx.TxStatus {
+	case message.GlobalStatusRollbacking,
+		message.GlobalStatusRollbackRetrying,
+		message.GlobalStatusTimeoutRollbacking,
+		message.GlobalStatusTimeoutRollbackRetrying,
+		message.GlobalStatusRollbacked,
+		message.GlobalStatusRollbackFailed,
+		message.GlobalStatusTimeoutRollbacked,
+		message.GlobalStatusTimeoutRollbackFailed:
+		return metrics.OperationValueRollback
+	default:
+		return metrics.OperationValueCommit
+	}
 }
 
 // An RPC error can leave the transaction in progress. Only a terminal TC
