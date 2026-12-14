@@ -33,7 +33,22 @@ import (
 
 var ErrBranchReportResponseFault = errors.New("branch report response fault")
 
-type GettyRMRemoting struct{}
+type GettyRMRemoting struct {
+	send func(interface{}) (interface{}, error)
+}
+
+// NewGettyRMRemoting allows a custom sender for requests on the default
+// connection. The zero value uses the shared Getty client.
+func NewGettyRMRemoting(send func(interface{}) (interface{}, error)) *GettyRMRemoting {
+	return &GettyRMRemoting{send: send}
+}
+
+func (r *GettyRMRemoting) sendRequest(req interface{}) (interface{}, error) {
+	if r.send != nil {
+		return r.send(req)
+	}
+	return getty.GetGettyRemotingClient().SendSyncRequest(req)
+}
 
 // BranchRegister  Register branch of global transaction
 func (r *GettyRMRemoting) BranchRegister(param rm.BranchRegisterParam) (int64, error) {
@@ -44,7 +59,7 @@ func (r *GettyRMRemoting) BranchRegister(param rm.BranchRegisterParam) (int64, e
 		BranchType:      param.BranchType,
 		ApplicationData: []byte(param.ApplicationData),
 	}
-	resp, err := getty.GetGettyRemotingClient().SendSyncRequest(request)
+	resp, err := r.sendRequest(request)
 	if err != nil || resp == nil {
 		log.Errorf("BranchRegister error: %v, res %v", err.Error(), resp)
 		return 0, err
@@ -66,7 +81,7 @@ func (r *GettyRMRemoting) BranchReport(param rm.BranchReportParam) error {
 		BranchType:      param.BranchType,
 	}
 
-	resp, err := getty.GetGettyRemotingClient().SendSyncRequest(request)
+	resp, err := r.sendRequest(request)
 	if err != nil {
 		log.Errorf("branch report request error: %+v", err)
 		return err
@@ -90,7 +105,7 @@ func (r *GettyRMRemoting) LockQuery(param rm.LockQueryParam) (bool, error) {
 			BranchType: param.BranchType,
 		},
 	}
-	res, err := getty.GetGettyRemotingClient().SendSyncRequest(req)
+	res, err := r.sendRequest(req)
 	if err != nil {
 		log.Errorf("send lock query request error: {%#v}", err.Error())
 		return false, err
@@ -146,7 +161,7 @@ func (r *GettyRMRemoting) registerResource(resource rm.Resource, session dubboge
 		},
 		ResourceIds: resource.GetResourceId(),
 	}
-	res, err := sendSyncRequest(req, session)
+	res, err := r.sendSyncRequest(req, session)
 	if err != nil {
 		log.Errorf("RegisterResourceManager error: {%#v}", err.Error())
 		return err
@@ -160,9 +175,9 @@ func (r *GettyRMRemoting) registerResource(resource rm.Resource, session dubboge
 	return nil
 }
 
-func sendSyncRequest(req message.RegisterRMRequest, session dubbogetty.Session) (interface{}, error) {
+func (r *GettyRMRemoting) sendSyncRequest(req message.RegisterRMRequest, session dubbogetty.Session) (interface{}, error) {
 	if session == nil {
-		return getty.GetGettyRemotingClient().SendSyncRequest(req)
+		return r.sendRequest(req)
 	}
 	return getty.GetGettyRemotingClient().SendSyncRequestOnSession(req, session)
 }

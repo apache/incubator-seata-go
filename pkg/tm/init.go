@@ -17,10 +17,22 @@
 
 package tm
 
+import "seata.apache.org/seata-go/v2/pkg/metrics"
+
 var config TmConfig
 
 func InitTm(tmConfig TmConfig) {
 	config = tmConfig
+}
+
+// InitTmWithMetrics initializes TM configuration and installs a metrics-aware
+// global transaction manager.
+func InitTmWithMetrics(tmConfig TmConfig, manager GlobalTransactionManager, registry metrics.Registry, applicationID, group string) {
+	InitTm(tmConfig)
+	if manager == nil {
+		return
+	}
+	SetGlobalTransactionManager(newMetricsGlobalTransactionManager(manager, registry, applicationID, group))
 }
 
 func GetTmConfig() TmConfig {
