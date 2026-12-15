@@ -289,7 +289,27 @@ func TestDataValidationAndGoOnDisabledValidation(t *testing.T) {
 }
 
 func TestDataValidationAndGoOnIsRecordsEqualsError(t *testing.T) {
-	t.Skip("Skipping test that requires gomonkey function patching which doesn't work well with coverage mode")
+	previous := undo.UndoConfig
+	undo.UndoConfig.DataValidation = true
+	t.Cleanup(func() { undo.UndoConfig = previous })
+
+	image := func(name string) *types.RecordImage {
+		return &types.RecordImage{
+			TableName: "t_user",
+			TableMeta: &types.TableMeta{TableName: "t_user"},
+			Rows: []types.RowImage{{
+				Columns: []types.ColumnImage{{ColumnName: "name", Value: name}},
+			}},
+		}
+	}
+	executor := &BaseExecutor{
+		sqlUndoLog: undo.SQLUndoLog{BeforeImage: image("Alice"), AfterImage: image("Bob")},
+	}
+
+	proceed, err := executor.dataValidationAndGoOn(context.Background(), nil)
+
+	assert.False(t, proceed)
+	assert.EqualError(t, err, "primary key list is empty")
 }
 
 func TestQueryCurrentRecordsNilUndoImage(t *testing.T) {
