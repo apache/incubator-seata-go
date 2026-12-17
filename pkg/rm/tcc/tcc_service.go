@@ -256,33 +256,33 @@ func (t *TCCServiceProxy) getOrCreateBusinessActionContext(params interface{}) *
 	}
 	n := typ.NumField()
 	for i := 0; i < n; i++ {
-		sf := typ.Field(i)
-		if sf.Type == rm.TypBusinessContextInterface {
-			v := val.Field(i).Interface()
-			if v != nil {
-				return v.(*tm.BusinessActionContext)
-			}
+		field := val.Field(i)
+		if !field.CanInterface() {
+			continue
 		}
-		if sf.Type == reflect.TypeOf(tm.BusinessActionContext{}) && val.Field(i).CanInterface() {
-			v := val.Field(i).Interface().(tm.BusinessActionContext)
+		switch field.Type() {
+		case rm.TypBusinessContextInterface:
+			if !field.IsNil() {
+				return field.Interface().(*tm.BusinessActionContext)
+			}
+		case reflect.TypeOf(tm.BusinessActionContext{}):
+			v := field.Interface().(tm.BusinessActionContext)
 			return &v
 		}
 	}
 	return &tm.BusinessActionContext{}
 }
 
-// obtainStructValueType check o is struct or pointer enum
+// obtainStructValueType accepts a struct or a non-nil pointer directly to a struct.
 func obtainStructValueType(o interface{}) (bool, reflect.Value, reflect.Type) {
 	v := reflect.ValueOf(o)
-	t := reflect.TypeOf(o)
-	switch v.Kind() {
-	case reflect.Struct:
-		return true, v, t
-	case reflect.Ptr:
-		return true, v.Elem(), t.Elem()
-	default:
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
 		return false, v, nil
 	}
+	return true, v, v.Type()
 }
 
 func (t *TCCServiceProxy) GetTransactionInfo() tm.GtxConfig {
