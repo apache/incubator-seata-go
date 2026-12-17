@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/constant"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine/sequence"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
@@ -41,6 +43,8 @@ var (
 )
 
 type StateMachineRepositoryImpl struct {
+	mutex                          sync.RWMutex
+	loads                          singleflight.Group
 	stateMachineMapById            map[string]statelang.StateMachine
 	stateMachineMapByNameAndTenant map[string]statelang.StateMachine
 
@@ -49,68 +53,60 @@ type StateMachineRepositoryImpl struct {
 	defaultTenantId string
 	jsonParserName  string
 	charset         string
-	mutex           *sync.Mutex
+}
+
+func newStateMachineRepository() *StateMachineRepositoryImpl {
+	return &StateMachineRepositoryImpl{
+		stateMachineMapById:            make(map[string]statelang.StateMachine),
+		stateMachineMapByNameAndTenant: make(map[string]statelang.StateMachine),
+		seqGenerator:                   sequence.NewUUIDSeqGenerator(),
+		jsonParserName:                 DefaultJsonParser,
+		charset:                        "UTF-8",
+	}
 }
 
 func GetStateMachineRepositoryImpl() *StateMachineRepositoryImpl {
-	if stateMachineRepositoryImpl == nil {
-		onceStateMachineRepositoryImpl.Do(func() {
-			//TODO charset is not use
-			//TODO using json parser
-			stateMachineRepositoryImpl = &StateMachineRepositoryImpl{
-				stateMachineMapById:            make(map[string]statelang.StateMachine),
-				stateMachineMapByNameAndTenant: make(map[string]statelang.StateMachine),
-				seqGenerator:                   sequence.NewUUIDSeqGenerator(),
-				jsonParserName:                 DefaultJsonParser,
-				charset:                        "UTF-8",
-				mutex:                          &sync.Mutex{},
-			}
-		})
-	}
-
+	onceStateMachineRepositoryImpl.Do(func() {
+		stateMachineRepositoryImpl = newStateMachineRepository()
+	})
 	return stateMachineRepositoryImpl
 }
 
 func (s *StateMachineRepositoryImpl) SetDefaultTenantId(tenantId string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.defaultTenantId = tenantId
 }
 
 func (s *StateMachineRepositoryImpl) GetDefaultTenantId() string {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
 	return s.defaultTenantId
 }
 
 func (s *StateMachineRepositoryImpl) GetStateMachineById(stateMachineId string) (statelang.StateMachine, error) {
-	stateMachine := s.stateMachineMapById[stateMachineId]
-	if stateMachine == nil && s.stateLangStore != nil {
+	return s.getOrLoad(s.stateMachineMapById, stateMachineId, "id:", func(langStore store.StateLangStore) (statelang.StateMachine, error) {
+		machine, err := langStore.GetStateMachineById(stateMachineId)
+		if err != nil || machine == nil {
+			return machine, err
+		}
+		if err := parseStoredMachine(machine); err != nil {
+			return machine, err
+		}
+
+		nameKey := machine.Name() + "_" + machine.TenantId()
 		s.mutex.Lock()
 		defer s.mutex.Unlock()
-
-		stateMachine = s.stateMachineMapById[stateMachineId]
-		if stateMachine == nil {
-			oldStateMachine, err := s.stateLangStore.GetStateMachineById(stateMachineId)
-			if err != nil {
-				return oldStateMachine, err
-			}
-			if oldStateMachine == nil {
-				return nil, nil
-			}
-
-			parseStatMachine, err := parser.NewJSONStateMachineParser().Parse(oldStateMachine.Content())
-			if err != nil {
-				return oldStateMachine, err
-			}
-
-			oldStateMachine.SetStartState(parseStatMachine.StartState())
-			for key, val := range parseStatMachine.States() {
-				oldStateMachine.States()[key] = val
-			}
-
-			s.stateMachineMapById[stateMachineId] = oldStateMachine
-			s.stateMachineMapByNameAndTenant[oldStateMachine.Name()+"_"+oldStateMachine.TenantId()] = oldStateMachine
-			return oldStateMachine, nil
+		if cached := s.stateMachineMapById[stateMachineId]; cached != nil {
+			return cached, nil
 		}
-	}
-	return stateMachine, nil
+		s.stateMachineMapById[stateMachineId] = machine
+		// A historical ID must not replace an already cached latest version.
+		if s.stateMachineMapByNameAndTenant[nameKey] == nil {
+			s.stateMachineMapByNameAndTenant[nameKey] = machine
+		}
+		return machine, nil
+	})
 }
 
 func (s *StateMachineRepositoryImpl) GetStateMachineByNameAndTenantId(stateMachineName string, tenantId string) (statelang.StateMachine, error) {
@@ -126,84 +122,109 @@ func (s *StateMachineRepositoryImpl) GetStateMachineByNameAndTenantId(stateMachi
 
 func (s *StateMachineRepositoryImpl) GetLastVersionStateMachine(stateMachineName string, tenantId string) (statelang.StateMachine, error) {
 	key := stateMachineName + "_" + tenantId
-	stateMachine := s.stateMachineMapByNameAndTenant[key]
-	if stateMachine == nil && s.stateLangStore != nil {
+	return s.getOrLoad(s.stateMachineMapByNameAndTenant, key, "name:", func(langStore store.StateLangStore) (statelang.StateMachine, error) {
+		machine, err := langStore.GetLastVersionStateMachine(stateMachineName, tenantId)
+		if err != nil || machine == nil {
+			return machine, err
+		}
+		if err := parseStoredMachine(machine); err != nil {
+			return machine, err
+		}
+
+		id := machine.ID()
 		s.mutex.Lock()
 		defer s.mutex.Unlock()
-
-		stateMachine = s.stateMachineMapById[key]
-		if stateMachine == nil {
-			oldStateMachine, err := s.stateLangStore.GetLastVersionStateMachine(stateMachineName, tenantId)
-			if err != nil {
-				return oldStateMachine, err
-			}
-			if oldStateMachine == nil {
-				return nil, nil
-			}
-
-			parseStatMachine, err := parser.NewJSONStateMachineParser().Parse(oldStateMachine.Content())
-			if err != nil {
-				return oldStateMachine, err
-			}
-
-			oldStateMachine.SetStartState(parseStatMachine.StartState())
-			for key, val := range parseStatMachine.States() {
-				oldStateMachine.States()[key] = val
-			}
-
-			s.stateMachineMapById[oldStateMachine.ID()] = oldStateMachine
-			s.stateMachineMapByNameAndTenant[key] = oldStateMachine
-			return oldStateMachine, nil
+		if cached := s.stateMachineMapByNameAndTenant[key]; cached != nil {
+			return cached, nil
 		}
+		s.stateMachineMapById[id] = machine
+		s.stateMachineMapByNameAndTenant[key] = machine
+		return machine, nil
+	})
+}
+
+func (s *StateMachineRepositoryImpl) getOrLoad(index map[string]statelang.StateMachine, key, prefix string,
+	load func(store.StateLangStore) (statelang.StateMachine, error)) (statelang.StateMachine, error) {
+	s.mutex.RLock()
+	machine := index[key]
+	langStore := s.stateLangStore
+	s.mutex.RUnlock()
+	if machine != nil || langStore == nil {
+		return machine, nil
 	}
-	return stateMachine, nil
+
+	result, err, _ := s.loads.Do(prefix+key, func() (any, error) {
+		// A previous load may have finished between the first miss and Do.
+		s.mutex.RLock()
+		cached := index[key]
+		s.mutex.RUnlock()
+		if cached != nil {
+			return cached, nil
+		}
+		return load(langStore)
+	})
+	if result == nil {
+		return nil, err
+	}
+	return result.(statelang.StateMachine), err
+}
+
+func parseStoredMachine(machine statelang.StateMachine) error {
+	parsed, err := parser.NewJSONStateMachineParser().Parse(machine.Content())
+	if err != nil {
+		return err
+	}
+	machine.SetStartState(parsed.StartState())
+	for key, state := range parsed.States() {
+		machine.States()[key] = state
+	}
+	return nil
 }
 
 func (s *StateMachineRepositoryImpl) RegistryStateMachine(machine statelang.StateMachine) error {
-	stateMachineName := machine.Name()
-	tenantId := machine.TenantId()
-	if tenantId == "" && s.defaultTenantId != "" {
-		machine.SetTenantId(s.defaultTenantId)
-		tenantId = s.defaultTenantId
+	s.mutex.RLock()
+	defaultTenantId, langStore, seqGenerator := s.defaultTenantId, s.stateLangStore, s.seqGenerator
+	s.mutex.RUnlock()
+
+	if machine.TenantId() == "" && defaultTenantId != "" {
+		machine.SetTenantId(defaultTenantId)
 	}
 
-	if s.stateLangStore != nil {
-		oldStateMachine, err := s.stateLangStore.GetLastVersionStateMachine(stateMachineName, tenantId)
+	if langStore != nil {
+		old, err := langStore.GetLastVersionStateMachine(machine.Name(), machine.TenantId())
 		if err != nil {
 			return err
 		}
-
-		if oldStateMachine != nil {
-			if oldStateMachine.Content() == machine.Content() && machine.Version() != "" && machine.Version() == oldStateMachine.Version() {
-				log.Debugf("StateMachine[%s] is already exist a same version", stateMachineName)
-				machine.SetID(oldStateMachine.ID())
-				machine.SetCreateTime(oldStateMachine.CreateTime())
-
-				s.stateMachineMapById[machine.ID()] = machine
-				s.stateMachineMapByNameAndTenant[machine.Name()+"_"+machine.TenantId()] = machine
-				return nil
-			}
-		}
-
-		if machine.ID() == "" {
-			machine.SetID(s.seqGenerator.GenerateId(constant.SeqEntityStateMachine, ""))
-		}
-
-		machine.SetCreateTime(time.Now())
-
-		err = s.stateLangStore.StoreStateMachine(machine)
-		if err != nil {
-			return err
+		if old != nil && old.Content() == machine.Content() && machine.Version() != "" && machine.Version() == old.Version() {
+			log.Debugf("StateMachine[%s] is already exist a same version", machine.Name())
+			machine.SetID(old.ID())
+			machine.SetCreateTime(old.CreateTime())
+			s.cacheRegisteredMachine(machine)
+			return nil
 		}
 	}
 
 	if machine.ID() == "" {
-		machine.SetID(s.seqGenerator.GenerateId(constant.SeqEntityStateMachine, ""))
+		machine.SetID(seqGenerator.GenerateId(constant.SeqEntityStateMachine, ""))
+	}
+	if langStore != nil {
+		machine.SetCreateTime(time.Now())
+		if err := langStore.StoreStateMachine(machine); err != nil {
+			return err
+		}
 	}
 
-	s.stateMachineMapById[machine.ID()] = machine
-	s.stateMachineMapByNameAndTenant[machine.Name()+"_"+machine.TenantId()] = machine
+	s.cacheRegisteredMachine(machine)
 	return nil
+}
+
+func (s *StateMachineRepositoryImpl) cacheRegisteredMachine(machine statelang.StateMachine) {
+	id := machine.ID()
+	key := machine.Name() + "_" + machine.TenantId()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.stateMachineMapById[id] = machine
+	s.stateMachineMapByNameAndTenant[key] = machine
 }
 
 func (s *StateMachineRepositoryImpl) RegistryStateMachineByReader(reader io.Reader) error {
@@ -223,7 +244,9 @@ func (s *StateMachineRepositoryImpl) RegistryStateMachineByReader(reader io.Read
 	}
 
 	parseStatMachine.SetContent(json)
-	s.RegistryStateMachine(parseStatMachine)
+	if err := s.RegistryStateMachine(parseStatMachine); err != nil {
+		return err
+	}
 
 	log.Debugf("===== StateMachine Loaded: %s", json)
 
@@ -231,25 +254,37 @@ func (s *StateMachineRepositoryImpl) RegistryStateMachineByReader(reader io.Read
 }
 
 func (s *StateMachineRepositoryImpl) SetStateLangStore(stateLangStore store.StateLangStore) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.stateLangStore = stateLangStore
 }
 
 func (s *StateMachineRepositoryImpl) SetSeqGenerator(seqGenerator sequence.SeqGenerator) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.seqGenerator = seqGenerator
 }
 
 func (s *StateMachineRepositoryImpl) SetCharset(charset string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.charset = charset
 }
 
 func (s *StateMachineRepositoryImpl) GetCharset() string {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
 	return s.charset
 }
 
 func (s *StateMachineRepositoryImpl) SetJsonParserName(jsonParserName string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.jsonParserName = jsonParserName
 }
 
 func (s *StateMachineRepositoryImpl) GetJsonParserName() string {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
 	return s.jsonParserName
 }
