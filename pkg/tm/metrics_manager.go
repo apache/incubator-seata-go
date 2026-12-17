@@ -19,6 +19,7 @@ package tm
 
 import (
 	"context"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -44,7 +45,10 @@ func NewMetricsGlobalTransactionManager(delegate GlobalTransactionManager, regis
 }
 
 func newMetricsGlobalTransactionManager(delegate GlobalTransactionManager, registry metrics.Registry, app, group string) GlobalTransactionManager {
-	if registry == nil || registry == metrics.NoopRegistry {
+	if registry == nil || registry == metrics.NoopRegistry || isNilInterface(delegate) {
+		return delegate
+	}
+	if _, ok := delegate.(*metricsGlobalTransactionManager); ok {
 		return delegate
 	}
 	return &metricsGlobalTransactionManager{delegate, txmetrics.New(registry, app, group, metrics.RoleValueTM)}
@@ -139,8 +143,11 @@ func (m *metricsGlobalTransactionManager) recordEnd(ctx context.Context, tx *Glo
 				name = tx.TxName
 			}
 		}
-		outcome, terminal := endOutcome(status)
-		if terminal && tx != nil && tx == GetTx(ctx) {
+		outcome := endOutcome(status)
+		// Commit, Rollback, and GlobalReport own their retries internally. Once
+		// one returns, the local launcher context will not retry it, and Swap
+		// keeps nested or duplicate exits from releasing the gauge twice.
+		if tx != nil && tx == GetTx(ctx) {
 			v := ctx.Value(seataContextVariable).(*ContextVariable)
 			if gauge := v.activeGauge.Swap(nil); gauge != nil {
 				gauge.Sub(1)
@@ -180,19 +187,32 @@ func reportOperation(tx *GlobalTransaction) string {
 	}
 }
 
-// An RPC error can leave the transaction in progress. Only a terminal TC
-// status releases the gauge, so a retry cannot decrement it twice.
-func endOutcome(status message.GlobalStatus) (string, bool) {
+// endOutcome maps terminal TC statuses to metric outcomes. Active retrying
+// statuses keep the status "active" while the operation itself still exits.
+func endOutcome(status message.GlobalStatus) string {
 	switch status {
 	case message.GlobalStatusCommitted, message.GlobalStatusAsyncCommitting:
-		return metrics.StatusValueCommitted, true
+		return metrics.StatusValueCommitted
 	case message.GlobalStatusRollbacked, message.GlobalStatusTimeoutRollbacked:
-		return metrics.StatusValueRollbacked, true
+		return metrics.StatusValueRollbacked
 	case message.GlobalStatusCommitFailed, message.GlobalStatusRollbackFailed, message.GlobalStatusTimeoutRollbackFailed:
-		return metrics.StatusValueFailed, true
+		return metrics.StatusValueFailed
 	case message.GlobalStatusFinished:
-		return metrics.StatusValueActive, true
+		return metrics.StatusValueActive
 	default:
-		return metrics.StatusValueActive, false
+		return metrics.StatusValueActive
+	}
+}
+
+func isNilInterface(value interface{}) bool {
+	if value == nil {
+		return true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
 	}
 }

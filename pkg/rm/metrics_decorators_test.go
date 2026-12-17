@@ -231,6 +231,43 @@ func TestMetricsBranchAttempts(t *testing.T) {
 	}
 }
 
+func TestMetricsBranchReportStatuses(t *testing.T) {
+	original := GetRmConfig()
+	t.Cleanup(func() { InitRm(original) })
+	InitRm(RmConfig{ApplicationID: "order-service", TxServiceGroup: "default-group"})
+
+	for _, test := range []struct {
+		name       string
+		status     branch.BranchStatus
+		wantStatus string
+	}{
+		{"unknown", branch.BranchStatusUnknown, metrics.StatusValueFailed},
+		{"registered", branch.BranchStatusRegistered, metrics.StatusValueActive},
+		{"phase one done", branch.BranchStatusPhaseoneDone, metrics.StatusValueActive},
+		{"phase one failed", branch.BranchStatusPhaseoneFailed, metrics.StatusValueFailed},
+		{"phase one timeout", branch.BranchStatusPhaseoneTimeout, metrics.StatusValueFailed},
+		{"phase two committed", branch.BranchStatusPhasetwoCommitted, metrics.StatusValueActive},
+		{"phase two commit failed retryable", branch.BranchStatusPhasetwoCommitFailedRetryable, metrics.StatusValueFailed},
+		{"phase two commit failed unretryable", branch.BranchStatusPhasetwoCommitFailedUnretryable, metrics.StatusValueFailed},
+		{"phase two rollbacked", branch.BranchStatusPhasetwoRollbacked, metrics.StatusValueActive},
+		{"phase two rollback failed retryable", branch.BranchStatusPhasetwoRollbackFailedRetryable, metrics.StatusValueFailed},
+		{"phase two rollback failed unretryable", branch.BranchStatusPhasetwoRollbackFailedUnretryable, metrics.StatusValueFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := compact.NewRegistry()
+			remote := NewMetricsRMRemoting(&metricsTestRemoting{}, registry)
+			require.NoError(t, remote.BranchReport(BranchReportParam{
+				BranchType: branch.BranchTypeAT,
+				Status:     test.status,
+			}))
+
+			measurements := registry.Measure()
+			requireMeasurement(t, measurements, "AT", metrics.OperationValueReport, "", test.wantStatus, metrics.MeterValueCounter, 1)
+			requireMeasurement(t, measurements, "AT", metrics.OperationValueReport, "", test.wantStatus, metrics.MeterValueTimer, 1)
+		})
+	}
+}
+
 func TestMetricsSQLResourceNames(t *testing.T) {
 	for _, kind := range []branch.BranchType{branch.BranchTypeAT, branch.BranchTypeXA} {
 		require.Empty(t, resourceName(kind, "host=db dbname=orders password=example/suffix"))
@@ -265,6 +302,21 @@ func TestMetricsRMRemotingPreservesConnectionAwareRegistration(t *testing.T) {
 	require.NoError(t, connectionAware.RegisterResourceOnConnection(resource, conn))
 	require.Same(t, resource, delegate.connection.resource)
 	require.Equal(t, conn, delegate.connection.conn)
+}
+
+func TestMetricsRMRemotingWrappingIsIdempotent(t *testing.T) {
+	registry := compact.NewRegistry()
+	delegate := &metricsTestRemoting{}
+	wrapped := NewMetricsRMRemoting(delegate, registry)
+	require.Same(t, wrapped, NewMetricsRMRemoting(wrapped, registry))
+
+	connectionAware := &metricsTestConnectionAwareRemoting{metricsTestRemoting: &metricsTestRemoting{}}
+	wrappedConnectionAware := NewMetricsRMRemoting(connectionAware, registry)
+	require.Same(t, wrappedConnectionAware, NewMetricsRMRemoting(wrappedConnectionAware, registry))
+
+	var typedNil *metricsTestRemoting
+	require.Nil(t, NewMetricsRMRemoting(typedNil, registry))
+	require.Nil(t, NewMetricsRMRemoting(nil, registry))
 }
 
 func TestMetricsResourceManagerReplay(t *testing.T) {

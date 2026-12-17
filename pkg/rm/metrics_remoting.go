@@ -33,6 +33,10 @@ func NewMetricsRMRemoting(delegate RMRemoting, registry metrics.Registry) RMRemo
 	if registry == nil || registry == metrics.NoopRegistry || isNilInterface(delegate) {
 		return delegate
 	}
+	switch delegate.(type) {
+	case *metricsRMRemoting, *metricsConnectionAwareRMRemoting:
+		return delegate
+	}
 	app, group := GetRmAppAndGroup()
 	decorator := &metricsRMRemoting{delegate, txmetrics.New(registry, app, group, metrics.RoleValueRM)}
 	if aware, ok := delegate.(ConnectionAwareRMRemoting); ok {
@@ -60,10 +64,22 @@ func (r *metricsRMRemoting) BranchReport(param BranchReportParam) error {
 	status := metrics.StatusValueFailed
 	defer recordBranch(r.meters, param.BranchType, "", metrics.OperationValueReport, &status, time.Now())
 	err := r.RMRemoting.BranchReport(param)
-	if err == nil && param.Status != branch.BranchStatusPhaseoneFailed {
+	if err == nil && isSuccessfulBranchReport(param.Status) {
 		status = metrics.StatusValueActive
 	}
 	return err
+}
+
+func isSuccessfulBranchReport(status branch.BranchStatus) bool {
+	switch status {
+	case branch.BranchStatusRegistered,
+		branch.BranchStatusPhaseoneDone,
+		branch.BranchStatusPhasetwoCommitted,
+		branch.BranchStatusPhasetwoRollbacked:
+		return true
+	default:
+		return false
+	}
 }
 
 func recordBranch(meters *txmetrics.Cache, kind branch.BranchType, resource, operation string, status *string, start time.Time) {

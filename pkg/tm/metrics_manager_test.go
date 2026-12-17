@@ -288,6 +288,17 @@ func TestMetricsGlobalTransactionManagerParticipantAndNoopRegistry(t *testing.T)
 	require.Empty(t, metrics.NoopRegistry.Measure())
 }
 
+func TestMetricsGlobalTransactionManagerWrappingIsIdempotent(t *testing.T) {
+	registry := compact.NewRegistry()
+	delegate := &metricsManagerStub{}
+	wrapped := NewMetricsGlobalTransactionManager(delegate, registry)
+	require.Same(t, wrapped, NewMetricsGlobalTransactionManager(wrapped, registry))
+
+	var typedNil *metricsManagerStub
+	require.Nil(t, NewMetricsGlobalTransactionManager(typedNil, registry))
+	require.Nil(t, NewMetricsGlobalTransactionManager(nil, registry))
+}
+
 func TestMetricsGlobalTransactionManagerConcurrentDuplicateTerminalCalls(t *testing.T) {
 	registry := compact.NewRegistry()
 	manager := newMetricsGlobalTransactionManager(&metricsManagerStub{}, registry, "app", "group")
@@ -372,6 +383,64 @@ func TestMetricsGlobalTransactionManagerGlobalReport(t *testing.T) {
 	})
 }
 
+func TestMetricsGlobalTransactionManagerRetryingStatusReleasesActiveGauge(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		operation string
+		status    message.GlobalStatus
+		run       func(GlobalTransactionManager, context.Context, *GlobalTransaction) error
+	}{
+		{
+			name:      "commit retrying",
+			operation: metrics.OperationValueCommit,
+			status:    message.GlobalStatusCommitRetrying,
+			run: func(manager GlobalTransactionManager, ctx context.Context, tx *GlobalTransaction) error {
+				return manager.Commit(ctx, tx)
+			},
+		},
+		{
+			name:      "rollback retrying",
+			operation: metrics.OperationValueRollback,
+			status:    message.GlobalStatusRollbackRetrying,
+			run: func(manager GlobalTransactionManager, ctx context.Context, tx *GlobalTransaction) error {
+				return manager.Rollback(ctx, tx)
+			},
+		},
+		{
+			name:      "global report retrying",
+			operation: metrics.OperationValueRollback,
+			status:    message.GlobalStatusRollbackRetrying,
+			run: func(manager GlobalTransactionManager, ctx context.Context, tx *GlobalTransaction) error {
+				_, err := manager.GlobalReport(ctx, tx)
+				return err
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := compact.NewRegistry()
+			delegate := &metricsManagerStub{
+				commit: func(_ context.Context, tx *GlobalTransaction) error {
+					tx.TxStatus = test.status
+					return nil
+				},
+				rollback: func(_ context.Context, tx *GlobalTransaction) error {
+					tx.TxStatus = test.status
+					return nil
+				},
+			}
+			manager := newMetricsGlobalTransactionManager(delegate, registry, "app", "group")
+			ctx := launcherContext("retrying")
+			require.NoError(t, manager.Begin(ctx, time.Second))
+			tx := GetTx(ctx)
+			tx.TxStatus = test.status
+
+			require.NoError(t, test.run(manager, ctx, tx))
+			require.Equal(t, float64(0), measurementValueForName(t, registry, "retrying", "gauge", "active", ""))
+			require.Equal(t, float64(1), measurementValueForName(t, registry, "retrying", "timer", "active", test.operation, metrics.StatisticValueCount))
+		})
+	}
+}
+
 func TestMetricsWithGlobalTxPropagation(t *testing.T) {
 	resetGlobalTransactionManagerForTest(t)
 	original := GetTmConfig()
@@ -433,7 +502,7 @@ func TestMetricsActiveGaugeRetainsBeginName(t *testing.T) {
 	}
 }
 
-func TestMetricsNonTerminalFailureAndRetry(t *testing.T) {
+func TestMetricsNonTerminalFailureReleasesActiveGaugeOnce(t *testing.T) {
 	registry := compact.NewRegistry()
 	failure := errors.New("RPC failed")
 	delegate := &metricsManagerStub{rollback: func(context.Context, *GlobalTransaction) error { return failure }}
@@ -441,7 +510,7 @@ func TestMetricsNonTerminalFailureAndRetry(t *testing.T) {
 	ctx := launcherContext("createOrder")
 	require.NoError(t, manager.Begin(ctx, time.Second))
 	require.Same(t, failure, manager.Rollback(ctx, GetTx(ctx)))
-	require.Equal(t, float64(1), measurementValue(t, registry, "gauge", "active", ""))
+	require.Equal(t, float64(0), measurementValue(t, registry, "gauge", "active", ""))
 	require.Equal(t, float64(1), measurementValue(t, registry, "counter", "failed", "rollback"))
 	require.Equal(t, float64(1), measurementValue(t, registry, "timer", "failed", "rollback", "count"))
 	delegate.rollback = func(_ context.Context, tx *GlobalTransaction) error {
@@ -451,6 +520,21 @@ func TestMetricsNonTerminalFailureAndRetry(t *testing.T) {
 	require.Same(t, failure, manager.Rollback(ctx, GetTx(ctx)))
 	require.Equal(t, float64(0), measurementValue(t, registry, "gauge", "active", ""))
 	require.Equal(t, float64(2), measurementValue(t, registry, "counter", "failed", "rollback"))
+}
+
+func TestMetricsGlobalTransactionManagerPanicReleasesActiveGauge(t *testing.T) {
+	registry := compact.NewRegistry()
+	manager := NewMetricsGlobalTransactionManager(&metricsManagerStub{
+		commit: func(context.Context, *GlobalTransaction) error { panic("commit panic") },
+	}, registry)
+	ctx := launcherContext("panicCommit")
+	require.NoError(t, manager.Begin(ctx, time.Second))
+
+	require.PanicsWithValue(t, "commit panic", func() {
+		_ = manager.Commit(ctx, GetTx(ctx))
+	})
+	require.Equal(t, float64(0), measurementValueForName(t, registry, "panicCommit", "gauge", "active", ""))
+	require.Equal(t, float64(1), measurementValueForName(t, registry, "panicCommit", "counter", "failed", metrics.OperationValueCommit))
 }
 
 type failingMetricsRegistry struct{ metrics.Registry }
