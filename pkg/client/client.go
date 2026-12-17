@@ -25,6 +25,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec/config"
 	"seata.apache.org/seata-go/v2/pkg/discovery"
 	"seata.apache.org/seata-go/v2/pkg/integration"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol"
 	"seata.apache.org/seata-go/v2/pkg/remoting"
 	remoteConfig "seata.apache.org/seata-go/v2/pkg/remoting/config"
@@ -66,14 +67,19 @@ var (
 
 // InitTmClient init client tm client
 func initTmClient(cfg *Config) {
+	initTmClientWithMetrics(cfg, metrics.NoopRegistry)
+}
+
+func initTmClientWithMetrics(cfg *Config, registry metrics.Registry) {
 	onceInitTmClient.Do(func() {
-		tm.InitTm(cfg.ClientConfig.TmConfig)
+		var manager tm.GlobalTransactionManager
 		switch protocol.Protocol(remoteConfig.GetTransportConfig().Protocol) {
 		case protocol.ProtocolGRPC:
-			tm.SetGlobalTransactionManager(&grpcTM.GrpcGlobalTransactionManager{})
+			manager = &grpcTM.GrpcGlobalTransactionManager{}
 		default:
-			tm.SetGlobalTransactionManager(&gettyTM.GettyGlobalTransactionManager{})
+			manager = &gettyTM.GettyGlobalTransactionManager{}
 		}
+		tm.InitTmWithMetrics(cfg.ClientConfig.TmConfig, manager, registry, cfg.ApplicationID, cfg.TxServiceGroup)
 	})
 }
 
@@ -98,28 +104,34 @@ func initRemoting(cfg *Config) {
 
 // InitRmClient init client rm client
 func initRmClient(cfg *Config) {
+	initRmClientWithMetrics(cfg, metrics.NoopRegistry)
+}
+
+func initRmClientWithMetrics(cfg *Config, registry metrics.Registry) {
 	onceInitRmClient.Do(func() {
 		log.Init()
 		loadbalance.InitLoadBalanceConfig(cfg.ClientConfig.LoadBalanceConfig)
 		initRemoting(cfg)
-		rm.InitRm(rm.RmConfig{
+		rmConfig := rm.RmConfig{
 			Config:         cfg.ClientConfig.RmConfig,
 			ApplicationID:  cfg.ApplicationID,
 			TxServiceGroup: cfg.TxServiceGroup,
-		})
+		}
 		config.Init(cfg.ClientConfig.RmConfig.LockConfig)
+		var rmRemoting rm.RMRemoting
 		switch protocol.Protocol(remoteConfig.GetTransportConfig().Protocol) {
 		case protocol.ProtocolGRPC:
-			rm.SetRMRemotingInstance(&grpcRM.GrpcRMRemoting{})
+			rmRemoting = &grpcRM.GrpcRMRemoting{}
 		default:
-			rm.SetRMRemotingInstance(&gettyRM.GettyRMRemoting{})
+			rmRemoting = &gettyRM.GettyRMRemoting{}
 		}
+		rm.InitRmWithMetrics(rmConfig, rmRemoting, registry)
 		remoting.RegisterSessionOpenHook(rm.GetRmCacheInstance().RegisterCachedResources)
 		client.RegisterProcessor()
 		integration.Init()
-		tcc.InitTCC(cfg.TCCConfig.FenceConfig)
+		tcc.InitTCCWithMetrics(cfg.TCCConfig.FenceConfig, registry)
 		saga.InitSaga()
-		at.InitAT(cfg.ClientConfig.UndoConfig, cfg.AsyncWorkerConfig)
+		at.InitATWithMetrics(cfg.ClientConfig.UndoConfig, cfg.AsyncWorkerConfig, registry)
 		at.InitXA(cfg.ClientConfig.XaConfig)
 	})
 }

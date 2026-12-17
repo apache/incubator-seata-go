@@ -56,7 +56,9 @@ func (t *DefaultSagaTransactionalTemplate) RollbackTransaction(ctx context.Conte
 
 func (t *DefaultSagaTransactionalTemplate) BeginTransaction(ctx context.Context, timeout time.Duration, txName string) (*tm.GlobalTransaction, error) {
 	t.triggerBeforeBegin()
+	tm.SetTxRole(ctx, tm.Launcher)
 	tm.SetTxName(ctx, txName)
+	tm.SetTxStatus(ctx, message.GlobalStatusBegin)
 	err := tm.GetGlobalTransactionManager().Begin(ctx, timeout)
 	if err != nil {
 		return nil, err

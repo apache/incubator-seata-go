@@ -30,9 +30,9 @@ import (
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 
+	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/enum"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/store/db/model"
 	"seata.apache.org/seata-go/v2/pkg/tm"
@@ -1196,11 +1196,17 @@ func TestDrainCacheOnce_RetryExhaustedIsReported(t *testing.T) {
 		retryCount: maxFenceLogCacheRetries,
 	})
 
-	before := testutil.ToFloat64(fenceLogCleanRetryExhaustedTotal)
+	registry := compact.NewRegistry()
+	handler.ConfigureMetrics(registry)
 	handler.drainCacheOnce()
-	after := testutil.ToFloat64(fenceLogCleanRetryExhaustedTotal)
+	var after float64
+	for _, measurement := range registry.Measure() {
+		if measurement.Id.Name == "tcc_fence_log_clean_retry_exhausted_total" {
+			after = measurement.Value
+		}
+	}
 
-	assert.Equal(t, before+1, after)
+	assert.Equal(t, float64(1), after)
 	assert.Zero(t, handler.logCache.Len())
 	assert.Contains(t, logger.errorText(), "event=tcc_fence_log_clean_retry_exhausted")
 	assert.Contains(t, logger.errorText(), "retry_count=3")
