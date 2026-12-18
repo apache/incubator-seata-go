@@ -146,6 +146,43 @@ func TestGetActionContextParameters(t *testing.T) {
 	}, result)
 }
 
+func TestTCCParameterTypes(t *testing.T) {
+	type order struct {
+		ID int `tccParam:"orderId"`
+	}
+	value := order{ID: 42}
+	ptr := &value
+	tests := []struct {
+		name       string
+		param      interface{}
+		wantStruct bool
+	}{
+		{"nil", nil, false},
+		{"typed nil", (*order)(nil), false},
+		{"int pointer", new(int), false},
+		{"nil int pointer", (*int)(nil), false},
+		{"double pointer", &ptr, false},
+		{"nil inner pointer", new(*order), false},
+		{"nil outer pointer", (**order)(nil), false},
+		{"struct", value, true},
+		{"struct pointer", ptr, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ok, _, _ := obtainStructValueType(tt.param)
+			assert.Equal(t, tt.wantStruct, ok)
+
+			want := map[string]interface{}{}
+			if tt.wantStruct {
+				want["orderId"] = value.ID
+			}
+			assert.Equal(t, want, testTccServiceProxy.getActionContextParameters(tt.param))
+			assert.Equal(t, &tm.BusinessActionContext{}, testTccServiceProxy.getOrCreateBusinessActionContext(tt.param))
+		})
+	}
+}
+
 func TestGetOrCreateBusinessActionContext(t *testing.T) {
 	tests := []struct {
 		param interface{}
@@ -154,6 +191,20 @@ func TestGetOrCreateBusinessActionContext(t *testing.T) {
 		{
 			param: nil,
 			want:  tm.BusinessActionContext{},
+		},
+		{
+			param: (*tm.BusinessActionContext)(nil),
+			want:  tm.BusinessActionContext{},
+		},
+		{
+			param: struct{ Context *tm.BusinessActionContext }{},
+			want:  tm.BusinessActionContext{},
+		},
+		{
+			param: struct{ context *tm.BusinessActionContext }{
+				context: &tm.BusinessActionContext{Xid: "private"},
+			},
+			want: tm.BusinessActionContext{},
 		},
 		{
 			param: tm.BusinessActionContext{
@@ -236,16 +287,53 @@ func TestGetOrCreateBusinessActionContext(t *testing.T) {
 
 	for _, tt := range tests {
 		result := testTccServiceProxy.getOrCreateBusinessActionContext(tt.param)
-		assert.Equal(t, tt.want, *result)
+		assert.Equal(t, &tt.want, result)
 	}
 }
 
 func TestRegisteBranch(t *testing.T) {
-	ctx := testdata2.GetTestContext()
-	err := testTccServiceProxy.registeBranch(ctx, nil)
-	assert.Nil(t, err)
-	bizContext := tm.GetBusinessActionContext(ctx)
-	assert.Equal(t, testBranchID, bizContext.BranchId)
+	type order struct {
+		Context *tm.BusinessActionContext
+		Backup  *tm.BusinessActionContext
+		ID      int `tccParam:"orderId"`
+	}
+	existing := &tm.BusinessActionContext{}
+	tests := []struct {
+		name        string
+		param       interface{}
+		wantOrderID interface{}
+		wantContext *tm.BusinessActionContext
+	}{
+		{name: "nil"},
+		{name: "typed nil", param: (*order)(nil)},
+		{name: "int pointer", param: new(int)},
+		{name: "double pointer", param: new(*order)},
+		{name: "nil context", param: &order{ID: 42}, wantOrderID: 42},
+		{
+			name:        "nil context before valid context",
+			param:       &order{Backup: existing, ID: 42},
+			wantOrderID: 42,
+			wantContext: existing,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testdata2.GetTestContext()
+			// TestMain replaces Prepare, so exercise the branch registration path directly.
+			require.NoError(t, testTccServiceProxy.registeBranch(ctx, tt.param))
+			bac := tm.GetBusinessActionContext(ctx)
+			require.NotNil(t, bac)
+			assert.Equal(t, testdata2.TestXid, bac.Xid)
+			assert.Equal(t, testBranchID, bac.BranchId)
+			assert.Equal(t, testdata2.ActionName, bac.ActionName)
+			assert.Equal(t, testdata2.ActionName, bac.ActionContext[constant.ActionName])
+			assert.Equal(t, tt.wantOrderID, bac.ActionContext["orderId"])
+			if tt.wantContext != nil {
+				assert.Same(t, tt.wantContext, bac)
+			}
+		})
+	}
 }
 
 func TestNewTCCServiceProxy(t *testing.T) {
@@ -269,7 +357,7 @@ func TestNewTCCServiceProxy(t *testing.T) {
 		{
 			"test1", args1, &TCCServiceProxy{
 				TCCResource: &TCCResource{
-					ResourceGroupId: `default:"DEFAULT"`,
+					ResourceGroupId: "DEFAULT",
 					AppName:         "seata-go-mock-app-name",
 					TwoPhaseAction:  twoPhaseAction1,
 				},
@@ -278,7 +366,7 @@ func TestNewTCCServiceProxy(t *testing.T) {
 		{
 			"test2", args2, &TCCServiceProxy{
 				TCCResource: &TCCResource{
-					ResourceGroupId: `default:"DEFAULT"`,
+					ResourceGroupId: "DEFAULT",
 					AppName:         "seata-go-mock-app-name",
 					TwoPhaseAction:  twoPhaseAction2,
 				},
