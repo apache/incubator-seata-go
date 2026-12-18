@@ -94,17 +94,13 @@ func (s *StateMachineRepositoryImpl) GetStateMachineById(stateMachineId string) 
 			return machine, err
 		}
 
-		nameKey := machine.Name() + "_" + machine.TenantId()
 		s.mutex.Lock()
 		defer s.mutex.Unlock()
 		if cached := s.stateMachineMapById[stateMachineId]; cached != nil {
 			return cached, nil
 		}
+		// An ID lookup can return a historical definition, even on a cold cache.
 		s.stateMachineMapById[stateMachineId] = machine
-		// A historical ID must not replace an already cached latest version.
-		if s.stateMachineMapByNameAndTenant[nameKey] == nil {
-			s.stateMachineMapByNameAndTenant[nameKey] = machine
-		}
 		return machine, nil
 	})
 }

@@ -322,15 +322,22 @@ func TestRepositorySingleflight(t *testing.T) {
 			finished.Wait()
 			byID, err := repository.GetStateMachineById("id")
 			require.NoError(t, err)
-			byName, err := repository.GetStateMachineByNameAndTenantId("order", "tenant")
-			require.NoError(t, err)
-			assert.Same(t, byID, byName)
+			require.NotNil(t, byID)
 			if lookup == "id" {
 				assert.EqualValues(t, 1, langStore.idCalls.Load())
 				assert.Zero(t, langStore.latestCalls.Load())
 			} else {
-				assert.EqualValues(t, 1, langStore.latestCalls.Load())
 				assert.Zero(t, langStore.idCalls.Load())
+			}
+
+			// Only a latest-version lookup can warm both indexes.
+			byName, err := repository.GetStateMachineByNameAndTenantId("order", "tenant")
+			require.NoError(t, err)
+			require.NotNil(t, byName)
+			assert.Equal(t, byID.ID(), byName.ID())
+			assert.EqualValues(t, 1, langStore.latestCalls.Load())
+			if lookup == "name" {
+				assert.Same(t, byID, byName)
 			}
 		})
 	}
@@ -412,6 +419,54 @@ func TestRepositoryIndependentLookups(t *testing.T) {
 	assert.Equal(t, "correct", machine.ID())
 	unblock()
 	require.NotNil(t, awaitResult(t, slow))
+}
+
+func TestRepositoryHistoricalIDDuringLatestLookup(t *testing.T) {
+	repository := newStateMachineRepository()
+	historical := testMachine("old")
+	current := testMachine("new")
+	current.SetVersion("2")
+	current.SetContent(strings.Replace(testDefinition, `"Version":"1"`, `"Version":"2"`, 1))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	langStore := &repositoryStore{
+		byID: func(string) (statelang.StateMachine, error) { return historical, nil },
+	}
+	langStore.latest = func(string, string) (statelang.StateMachine, error) {
+		if langStore.latestCalls.Load() == 1 {
+			close(entered)
+			<-release
+		}
+		return current, nil
+	}
+	repository.SetStateLangStore(langStore)
+	result := make(chan statelang.StateMachine, 1)
+	go func() {
+		machine, err := repository.GetLastVersionStateMachine("order", "tenant")
+		assert.NoError(t, err)
+		result <- machine
+	}()
+	awaitResult(t, entered)
+	resumed := make(chan statelang.StateMachine, 1)
+	go func() {
+		machine, err := repository.GetStateMachineById(historical.ID())
+		assert.NoError(t, err)
+		resumed <- machine
+	}()
+	require.Same(t, historical, awaitResult(t, resumed))
+	unblock()
+	require.Same(t, current, awaitResult(t, result))
+
+	latest, err := repository.GetLastVersionStateMachine("order", "tenant")
+	require.NoError(t, err)
+	assert.Same(t, current, latest)
+	byID, err := repository.GetStateMachineById(historical.ID())
+	require.NoError(t, err)
+	assert.Same(t, historical, byID)
+	assert.EqualValues(t, 1, langStore.latestCalls.Load())
+	assert.EqualValues(t, 1, langStore.idCalls.Load())
 }
 
 func TestRepositorySlowLoadPreservesRegistration(t *testing.T) {
