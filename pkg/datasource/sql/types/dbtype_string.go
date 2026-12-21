@@ -30,16 +30,17 @@ func _() {
 	_ = x[DBTypePostgreSQL-3]
 	_ = x[DBTypeSQLServer-4]
 	_ = x[DBTypeOracle-5]
+	_ = x[DBTypeMARIADB-6]
 }
 
-const _DBType_name = "DBTypeUnknownDBTypeMySQLDBTypePostgreSQLDBTypeSQLServerDBTypeOracle"
+const _DBType_name = "DBTypeUnknownDBTypeMySQLDBTypePostgreSQLDBTypeSQLServerDBTypeOracleDBTypeMARIADB"
 
-var _DBType_index = [...]uint8{0, 13, 24, 40, 55, 67}
+var _DBType_index = [...]uint8{0, 13, 24, 40, 55, 67, 80}
 
 func (i DBType) String() string {
-	i -= 1
-	if i < 0 || i >= DBType(len(_DBType_index)-1) {
-		return "DBType(" + strconv.FormatInt(int64(i+1), 10) + ")"
+	idx := int(i) - 1
+	if i < 1 || idx >= len(_DBType_index)-1 {
+		return "DBType(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
-	return _DBType_name[_DBType_index[i]:_DBType_index[i+1]]
+	return _DBType_name[_DBType_index[idx]:_DBType_index[idx+1]]
 }

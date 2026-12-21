@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
+	"seata.apache.org/seata-go/v2/pkg/remoting"
 	"seata.apache.org/seata-go/v2/pkg/remoting/grpc/pb"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 
@@ -97,6 +98,7 @@ func (c *Channel) hardReconnect() error {
 	client := pb.NewSeataServiceClient(conn)
 	err = c.reconnect(client)
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
 	c.conn = conn
@@ -127,11 +129,14 @@ func (c *Channel) reconnect(client pb.SeataServiceClient) error {
 		c.regLock.Lock()
 		defer c.regLock.Unlock()
 		if !c.registered.Load() {
-			if err = channelManager.registerTm(c.addr); err != nil {
+			if err = channelManager.registerTm(c.addr, c); err != nil {
 				return err
 			}
 			c.registered.Store(true)
 		}
+	}
+	if err = remoting.RunSessionOpenHooks(c); err != nil {
+		log.Errorf("register cached RM resources error: {%v}", err)
 	}
 
 	return nil
