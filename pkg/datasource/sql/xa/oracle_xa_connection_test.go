@@ -39,23 +39,6 @@ type oracleMockRows struct {
 	index int
 }
 
-type oracleMockTx struct {
-	commitErr   error
-	rollbackErr error
-	commits     int
-	rollbacks   int
-}
-
-func (tx *oracleMockTx) Commit() error {
-	tx.commits++
-	return tx.commitErr
-}
-
-func (tx *oracleMockTx) Rollback() error {
-	tx.rollbacks++
-	return tx.rollbackErr
-}
-
 func (r *oracleMockRows) Columns() []string { return []string{"FORMATID", "GLOBALID", "BRANCHID"} }
 
 func (r *oracleMockRows) Close() error { return nil }
@@ -124,9 +107,6 @@ func TestOracleXAConnLifecycleCalls(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			conn := mock.NewMockTestDriverConn(ctrl)
-			if test.operation == "start" {
-				conn.EXPECT().BeginTx(gomock.Any(), driver.TxOptions{}).Return(&oracleMockTx{}, nil)
-			}
 			conn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 					require.Contains(t, query, test.wantQuery)
@@ -150,10 +130,8 @@ func TestOracleXAConnLifecycleCalls(t *testing.T) {
 	}
 }
 
-func TestOracleXAConnStartDisablesAutoCommitAndEndRestoresIt(t *testing.T) {
+func TestOracleXAConnDoesNotOpenANativeTransaction(t *testing.T) {
 	conn := mock.NewMockTestDriverConn(gomock.NewController(t))
-	driverTx := &oracleMockTx{}
-	conn.EXPECT().BeginTx(gomock.Any(), driver.TxOptions{}).Return(driverTx, nil)
 	conn.EXPECT().ExecContext(gomock.Any(), oracleXAStartSQL, gomock.Any()).DoAndReturn(
 		func(_ context.Context, _ string, args []driver.NamedValue) (driver.Result, error) {
 			values := namedValues(args)
@@ -171,17 +149,11 @@ func TestOracleXAConnStartDisablesAutoCommitAndEndRestoresIt(t *testing.T) {
 
 	xaConn := &OracleXAConn{Conn: conn}
 	require.NoError(t, xaConn.Start(context.Background(), "global-7", TMNoFlags))
-	require.Same(t, driverTx, xaConn.driverTx)
 	require.NoError(t, xaConn.End(context.Background(), "global-7", TMSuccess))
-	require.Nil(t, xaConn.driverTx)
-	require.Equal(t, 1, driverTx.commits)
-	require.Zero(t, driverTx.rollbacks)
 }
 
-func TestOracleXAConnStartFailureRestoresAutoCommit(t *testing.T) {
+func TestOracleXAConnStartFailureReturnsError(t *testing.T) {
 	conn := mock.NewMockTestDriverConn(gomock.NewController(t))
-	driverTx := &oracleMockTx{}
-	conn.EXPECT().BeginTx(gomock.Any(), driver.TxOptions{}).Return(driverTx, nil)
 	conn.EXPECT().ExecContext(gomock.Any(), oracleXAStartSQL, gomock.Any()).DoAndReturn(
 		func(_ context.Context, _ string, args []driver.NamedValue) (driver.Result, error) {
 			values := namedValues(args)
@@ -193,9 +165,6 @@ func TestOracleXAConnStartFailureRestoresAutoCommit(t *testing.T) {
 	xaConn := &OracleXAConn{Conn: conn}
 	err := xaConn.Start(context.Background(), "global-7", TMNoFlags)
 	require.Error(t, err)
-	require.Nil(t, xaConn.driverTx)
-	require.Zero(t, driverTx.commits)
-	require.Equal(t, 1, driverTx.rollbacks)
 }
 
 func TestOracleXAConnPrepareReadOnly(t *testing.T) {

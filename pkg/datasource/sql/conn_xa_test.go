@@ -33,6 +33,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
@@ -46,6 +47,23 @@ import (
 type mysqlMockRows struct {
 	idx  int
 	data [][]interface{}
+}
+
+type countingDriverTx struct {
+	commitCalls   int
+	rollbackCalls int
+	commitErr     error
+	rollbackErr   error
+}
+
+func (t *countingDriverTx) Commit() error {
+	t.commitCalls++
+	return t.commitErr
+}
+
+func (t *countingDriverTx) Rollback() error {
+	t.rollbackCalls++
+	return t.rollbackErr
 }
 
 func (m *mysqlMockRows) Columns() []string {
@@ -76,6 +94,57 @@ func (m *mysqlMockRows) Next(dest []driver.Value) error {
 	}
 	m.idx++
 	return nil
+}
+
+type resetCloseTrackingConn struct {
+	resetCalls int
+	closeCalls int
+}
+
+func (c *resetCloseTrackingConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *resetCloseTrackingConn) Close() error {
+	c.closeCalls++
+	return nil
+}
+
+func (c *resetCloseTrackingConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *resetCloseTrackingConn) ResetSession(context.Context) error {
+	c.resetCalls++
+	return nil
+}
+
+type singleConnConnector struct {
+	conn driver.Conn
+}
+
+func (c *singleConnConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.conn, nil
+}
+
+func (c *singleConnConnector) Driver() driver.Driver {
+	return nil
+}
+
+type beginOnlyConn struct {
+	tx driver.Tx
+}
+
+func (c *beginOnlyConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *beginOnlyConn) Close() error {
+	return nil
+}
+
+func (c *beginOnlyConn) Begin() (driver.Tx, error) {
+	return c.tx, nil
 }
 
 type mockSQLInterceptor struct {
@@ -160,6 +229,7 @@ func (s *fakePreparedStmt) QueryContext(ctx context.Context, args []driver.Named
 
 func baseMockConn(mockConn *mock.MockTestDriverConn) {
 	branchStatusCache = gcache.New(1024).LRU().Expiration(time.Minute * 10).Build()
+	xaConnTimeout = time.Hour
 
 	mockConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
 		func(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -199,12 +269,7 @@ func baseMockConn(mockConn *mock.MockTestDriverConn) {
 		})
 }
 
-func initXAConnTestResource(t *testing.T) (*gomock.Controller, *sql.DB, *mockSQLInterceptor, *mockTxHook) {
-	ctrl := gomock.NewController(t)
-
-	mockMgr := initMockResourceManager(branch.BranchTypeXA, ctrl)
-	_ = mockMgr
-	//db, err := sql.Open("seata-xa-mysql", "root:seata_go@tcp(127.0.0.1:3306)/seata_go_test?multiStatements=true")
+func initXAConnTestDB(t *testing.T, ctrl *gomock.Controller) *sql.DB {
 	db, err := sql.Open("seata-xa-mysql", "root:12345678@tcp(127.0.0.1:3306)/seata_client?multiStatements=true&interpolateParams=true")
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +289,16 @@ func initXAConnTestResource(t *testing.T) (*gomock.Controller, *sql.DB, *mockSQL
 		connector.EXPECT().Connect(gomock.Any()).AnyTimes().Return(mockConn, nil)
 		return connector
 	})
+
+	return db
+}
+
+func initXAConnTestResource(t *testing.T) (*gomock.Controller, *sql.DB, *mockSQLInterceptor, *mockTxHook) {
+	ctrl := gomock.NewController(t)
+
+	mockMgr := initMockResourceManager(branch.BranchTypeXA, ctrl)
+	_ = mockMgr
+	db := initXAConnTestDB(t, ctrl)
 
 	mi := &mockSQLInterceptor{}
 	ti := &mockTxHook{}
@@ -261,37 +336,299 @@ func newMockXAConn(t *testing.T, ctrl *gomock.Controller, branchID int64) (*XACo
 	}, mockMgr
 }
 
-type readOnlyPrepareXAResource struct {
-	xa.XAResource
+func initXAConnTestResourceWithBranchReport(
+	t *testing.T,
+	branchID int64,
+	reportErr error,
+) (*gomock.Controller, *sql.DB, *int32) {
+	ctrl := gomock.NewController(t)
+
+	var phaseoneDoneReportCnt int32
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).AnyTimes().Return(branchID, nil)
+	mockMgr.EXPECT().BranchReport(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+		func(_ context.Context, param rm.BranchReportParam) error {
+			assert.Equal(t, branchID, param.BranchId)
+			if param.Status == branch.BranchStatusPhaseoneDone {
+				atomic.AddInt32(&phaseoneDoneReportCnt, 1)
+				return reportErr
+			}
+			return nil
+		},
+	)
+	mockMgr.EXPECT().RegisterResource(gomock.Any()).AnyTimes().Return(nil)
+	rm.GetRmCacheInstance().RegisterResourceManager(mockMgr)
+
+	db := initXAConnTestDB(t, ctrl)
+
+	exec.CleanCommonHook()
+	CleanTxHooks()
+
+	return ctrl, db, &phaseoneDoneReportCnt
 }
 
-func (r *readOnlyPrepareXAResource) End(context.Context, string, int) error { return nil }
+func TestConn_BeginTx_XAModeOracleBeginsTargetTx(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
 
-func (r *readOnlyPrepareXAResource) XAPrepare(context.Context, string) error { return xa.ErrXAReadOnly }
+	mockTx := mock.NewMockTestDriverTx(ctrl)
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(mockTx, nil)
 
-func TestXAConnCommitReadOnlyPrepareSkipsFailureRollback(t *testing.T) {
-	previousCache := branchStatusCache
-	branchStatusCache = gcache.New(16).LRU().Expiration(time.Minute).Build()
-	defer func() { branchStatusCache = previousCache }()
-
-	previousTimeout := xaConnTimeout
-	xaConnTimeout = time.Minute
-	defer func() { xaConnTimeout = previousTimeout }()
-
-	conn := &XAConn{
-		Conn: &Conn{
-			res:   &DBResource{dbType: types.DBTypeOracle},
-			txCtx: types.NewTxCtx(),
-		},
-		xaResource:         &readOnlyPrepareXAResource{},
-		xaBranchXid:        XaIdBuild("global-xid", 7),
-		xaActive:           true,
-		branchRegisterTime: time.Now(),
+	conn := &Conn{
+		targetConn: mockConn,
+		res:        &DBResource{dbType: types.DBTypeOracle},
+		txCtx:      &types.TransactionContext{TransactionMode: types.XAMode},
+		dbType:     types.DBTypeOracle,
 	}
 
-	assert.NoError(t, conn.Commit(context.Background()))
-	assert.False(t, conn.xaActive)
-	assert.Nil(t, conn.xaBranchXid, "read-only branches do not need a phase-two connection hold")
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	require.NoError(t, err)
+	require.Same(t, mockTx, tx.(*Tx).target)
+}
+
+func TestConn_BeginTx_XAModeOracleRestoresAutoCommitOnTargetBeginFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	beginErr := errors.New("begin failed")
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(nil, beginErr)
+
+	conn := &Conn{
+		targetConn: mockConn,
+		res:        &DBResource{dbType: types.DBTypeOracle},
+		txCtx:      &types.TransactionContext{TransactionMode: types.XAMode},
+		autoCommit: true,
+		dbType:     types.DBTypeOracle,
+	}
+
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	require.ErrorIs(t, err, beginErr)
+	require.Nil(t, tx)
+	assert.True(t, conn.GetAutoCommit())
+}
+
+func TestConn_BeginTx_XAModeMySQLKeepsExistingBehavior(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Times(0)
+
+	conn := &Conn{
+		targetConn: mockConn,
+		res:        &DBResource{dbType: types.DBTypeMySQL},
+		txCtx:      &types.TransactionContext{TransactionMode: types.XAMode},
+		dbType:     types.DBTypeMySQL,
+	}
+
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	require.NoError(t, err)
+	require.Nil(t, tx.(*Tx).target)
+}
+
+func TestXAConn_BeginTx_RestoresStateOnBranchRegisterFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	registerErr := errors.New("branch register failed")
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(int64(0), registerErr)
+	rm.GetRmCacheInstance().RegisterResourceManager(mockMgr)
+
+	mockTx := mock.NewMockTestDriverTx(ctrl)
+	mockTx.EXPECT().Rollback().Return(nil)
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(mockTx, nil)
+
+	previousTxCtx := types.NewTxCtx()
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: mockConn,
+			res:        &DBResource{dbType: types.DBTypeOracle, resourceID: "oracle-resource"},
+			txCtx:      previousTxCtx,
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, uuid.NewString())
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.ErrorIs(t, err, registerErr)
+	require.Nil(t, tx)
+	assert.True(t, conn.GetAutoCommit())
+	assert.Same(t, previousTxCtx, conn.txCtx)
+	assert.Nil(t, conn.tx)
+}
+
+func TestXAConn_BeginTx_CleansHeldConnectionOnXAStartFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(int64(13), nil)
+	rm.GetRmCacheInstance().RegisterResourceManager(mockMgr)
+
+	startErr := errors.New("xa start failed")
+
+	mockTx := mock.NewMockTestDriverTx(ctrl)
+	mockTx.EXPECT().Rollback().Return(nil)
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(mockTx, nil)
+	mockConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).Return(driver.ResultNoRows, startErr)
+
+	resource := &DBResource{dbType: types.DBTypeOracle, resourceID: "oracle-resource"}
+	previousTxCtx := types.NewTxCtx()
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: mockConn,
+			res:        resource,
+			txCtx:      previousTxCtx,
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	xid := uuid.NewString()
+	tm.SetXID(ctx, xid)
+	expectedBranchXID := XaIdBuild(xid, 13).String()
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.ErrorIs(t, err, startErr)
+	require.Nil(t, tx)
+
+	_, ok := resource.Lookup(expectedBranchXID)
+	assert.False(t, ok)
+	assert.True(t, conn.GetAutoCommit())
+	assert.Same(t, previousTxCtx, conn.txCtx)
+	assert.Nil(t, conn.tx)
+}
+
+func TestXAConn_ResetSession_MovesHeldConnectionOutOfPool(t *testing.T) {
+	xaID := XaIdBuild("prepared-held-xid", 88)
+	replacementConn := &resetCloseTrackingConn{}
+	resource := &DBResource{
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+		connector:    &singleConnConnector{conn: replacementConn},
+	}
+	targetConn := &resetCloseTrackingConn{}
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        resource,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+			autoCommit: false,
+			dbType:     types.DBTypeOracle,
+		},
+		xaResource:  &fakeXAResource{},
+		xaBranchXid: xaID,
+		xaActive:    true,
+		prepareTime: time.Now(),
+		isConnKept:  true,
+	}
+	require.NoError(t, resource.Hold(xaID.String(), conn))
+	conn.storeHeldConnectionCopy()
+
+	err := conn.ResetSession(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, targetConn.resetCalls)
+	assert.Nil(t, conn.xaBranchXid)
+	assert.False(t, conn.isConnKept)
+	assert.Same(t, replacementConn, conn.Conn.targetConn)
+
+	held, ok := resource.Lookup(xaID.String())
+	require.True(t, ok)
+	heldConn := held.(*XAConn)
+	assert.NotSame(t, conn, heldConn)
+	assert.Same(t, targetConn, heldConn.Conn.targetConn)
+
+	require.NoError(t, heldConn.XaCommit(context.Background(), xaID))
+	_, ok = resource.Lookup(xaID.String())
+	assert.False(t, ok)
+
+	require.NoError(t, heldConn.Close())
+	assert.Equal(t, 1, targetConn.closeCalls)
+	require.NoError(t, conn.Close())
+	assert.Equal(t, 1, replacementConn.closeCalls)
+}
+
+func TestXAConn_ResetSession_DoesNotDetachNonHeldPreparedConnection(t *testing.T) {
+	xaID := XaIdBuild("prepared-nonheld-xid", 90)
+	resource := &DBResource{dbType: types.DBTypeMySQL}
+	targetConn := &resetCloseTrackingConn{}
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        resource,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+			autoCommit: false,
+			dbType:     types.DBTypeMySQL,
+		},
+		xaResource:  &fakeXAResource{},
+		xaBranchXid: xaID,
+		xaActive:    true,
+		prepareTime: time.Now(),
+		isConnKept:  true,
+	}
+
+	err := conn.ResetSession(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, targetConn.resetCalls)
+	assert.True(t, conn.GetAutoCommit())
+	assert.Nil(t, conn.xaBranchXid)
+}
+
+func TestConn_BeginTxFallbackPreservesWrapperState(t *testing.T) {
+	targetTx := &countingDriverTx{}
+	conn := &Conn{
+		targetConn: &beginOnlyConn{tx: targetTx},
+		res:        &DBResource{dbType: types.DBTypeMySQL},
+		autoCommit: true,
+	}
+
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	assert.False(t, conn.GetAutoCommit())
+	assert.Equal(t, types.DBTypeMySQL, conn.txCtx.DBType)
+	assert.Equal(t, driver.TxOptions{}, conn.txCtx.TxOpt)
+}
+
+func TestConn_ExecContext_NormalizesNilDriverResult(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).Return(driver.Result(nil), nil)
+
+	conn := &Conn{
+		targetConn: mockConn,
+		res:        &DBResource{dbType: types.DBTypeOracle},
+		txCtx:      types.NewTxCtx(),
+		dbType:     types.DBTypeOracle,
+	}
+
+	result, err := conn.ExecContext(context.Background(), "INSERT INTO t VALUES (1)", nil)
+	require.NoError(t, err)
+	require.Equal(t, driver.ResultNoRows, result)
 }
 
 func TestXAConn_ShouldBeHeld(t *testing.T) {
@@ -332,6 +669,39 @@ func TestXAConn_ShouldBeHeld(t *testing.T) {
 			assert.Equal(t, tt.want, conn.ShouldBeHeld())
 		})
 	}
+}
+
+type closeTrackingDriverConn struct {
+	driver.Conn
+	closes *int32
+}
+
+func (c *closeTrackingDriverConn) Close() error {
+	atomic.AddInt32(c.closes, 1)
+	return c.Conn.Close()
+}
+
+func TestXAConn_Close_ClosesPhysicalConnWhenNotHeld(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	baseMockConn(mockConn)
+	var closes int32
+	xaConn := &XAConn{
+		Conn: &Conn{
+			res: &DBResource{dbType: types.DBTypePostgreSQL},
+			targetConn: &closeTrackingDriverConn{
+				Conn:   mockConn,
+				closes: &closes,
+			},
+		},
+		xaBranchXid: XaIdBuild("xid", 123),
+	}
+
+	assert.NoError(t, xaConn.Close())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&closes),
+		"closing a non-held XA connection must close the physical connection")
 }
 
 func TestXAConn_ExecContext(t *testing.T) {
@@ -636,6 +1006,193 @@ func TestXAConn_Rollback_PreparedBranchStillRollsBack(t *testing.T) {
 	assert.Error(t, err, "expected error to trigger rollback path")
 	assert.Equal(t, int32(1), atomic.LoadInt32(&rollbackSeen),
 		"XA ROLLBACK must run so a PREPARED branch releases its locks")
+}
+
+func TestXAConn_Rollback_ErrorHandling(t *testing.T) {
+	endErr := &mysql.MySQLError{Number: 1614, Message: "XA_RBDEADLOCK: Transaction branch was rolled back: deadlock was detected"}
+	rollbackErr := errors.New("rollback failed")
+	for _, tt := range []struct {
+		name        string
+		endErr      error
+		rollbackErr error
+	}{
+		{name: "rollback failure", rollbackErr: rollbackErr},
+		{name: "unclassified end failure", endErr: endErr},
+		{name: "end and rollback failures", endErr: endErr, rollbackErr: rollbackErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			t.Cleanup(func() { simulateExecContextError = nil })
+
+			xaConn, mockMgr := newMockXAConn(t, ctrl, 123)
+			mockMgr.EXPECT().BranchReport(gomock.Any(), gomock.Any()).Times(2).Return(nil)
+
+			ctx := tm.InitSeataContext(context.Background())
+			tm.SetXID(ctx, "rollback-error-test")
+			tx, err := xaConn.BeginTx(ctx, driver.TxOptions{})
+			require.NoError(t, err)
+
+			var queries []string
+			simulateExecContextError = func(query string) error {
+				switch {
+				case strings.HasPrefix(query, "XA END"):
+					queries = append(queries, "XA END")
+					return tt.endErr
+				case strings.HasPrefix(query, "XA ROLLBACK"):
+					queries = append(queries, "XA ROLLBACK")
+					return tt.rollbackErr
+				}
+				return nil
+			}
+
+			assert.NotPanics(t, func() { err = tx.Rollback() })
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "rollback xa branch on [rollback-error-test] - [123]")
+			if tt.endErr != nil {
+				assert.ErrorIs(t, err, tt.endErr)
+			}
+			if tt.rollbackErr != nil {
+				assert.ErrorIs(t, err, tt.rollbackErr)
+			}
+			assert.Equal(t, tt.rollbackErr == nil, xaConn.IsValid())
+			assert.Equal(t, tt.rollbackErr == nil, xaConn.rollBacked,
+				"only a successful XA ROLLBACK marks the branch as rolled back")
+			assert.False(t, xaConn.xaActive)
+			assert.Nil(t, xaConn.xaBranchXid)
+			assert.ErrorContains(t, tx.Rollback(), "inactive session")
+			assert.Equal(t, []string{"XA END", "XA ROLLBACK"}, queries,
+				"rollback must follow an END failure and must not run again after cleanup")
+		})
+	}
+}
+
+// Use real database/sql pooling with per-connection mocks. In particular, a
+// canceled transaction must not rely on the global error injection hooks.
+func newXARollbackTestPool(t *testing.T, ctrl *gomock.Controller, held bool, physicalConns ...driver.Conn) (*sql.DB, *mock.MockDataSourceManager) {
+	t.Helper()
+
+	previousCache := branchStatusCache
+	branchStatusCache = gcache.New(1024).LRU().Build()
+	t.Cleanup(func() { branchStatusCache = previousCache })
+	manager := mock.NewMockDataSourceManager(ctrl)
+	manager.SetBranchType(branch.BranchTypeXA)
+	registerResourceManagerForTest(t, manager)
+
+	resource := &DBResource{resourceID: "rollback-test", dbType: types.DBTypeMySQL, shouldBeHeld: held}
+	connector := mock.NewMockTestDriverConnector(ctrl)
+	var connects []*gomock.Call
+	for _, physicalConn := range physicalConns {
+		conn := &XAConn{Conn: &Conn{
+			res: resource, targetConn: physicalConn, txCtx: types.NewTxCtx(),
+			dbType: types.DBTypeMySQL, autoCommit: true,
+		}}
+		connects = append(connects, connector.EXPECT().Connect(gomock.Any()).Return(conn, nil))
+	}
+	gomock.InOrder(connects...)
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	return db, manager
+}
+
+func TestXAConn_Rollback_FailureDiscardsPooledConnection(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		cancel bool
+		held   bool
+	}{
+		{name: "explicit rollback"},
+		{name: "explicit rollback held connection", held: true},
+		{name: "context cancellation", cancel: true},
+		{name: "context cancellation held connection", cancel: true, held: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			first := mock.NewMockTestDriverConn(ctrl)
+			second := mock.NewMockTestDriverConn(ctrl)
+			second.EXPECT().Close().Return(nil)
+			db, manager := newXARollbackTestPool(t, ctrl, tt.held, first, second)
+
+			// An ordinary error leaves the driver open. Only invalidation should
+			// make database/sql discard it, including on the cancellation path
+			// (XAConn implements both SessionResetter and Validator).
+			rollbackErr := errors.New("rollback rejected")
+			closed := make(chan struct{})
+			xid := XaIdBuild("pool-rollback", 123).String()
+			gomock.InOrder(
+				manager.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(int64(123), nil),
+				first.EXPECT().ExecContext(gomock.Any(), "XA START '"+xid+"'", gomock.Any()).Return(driver.ResultNoRows, nil),
+				first.EXPECT().ExecContext(gomock.Any(), "XA END '"+xid+"'", gomock.Any()).Return(driver.ResultNoRows, nil),
+				first.EXPECT().ExecContext(gomock.Any(), "XA ROLLBACK '"+xid+"'", gomock.Any()).Return(nil, rollbackErr),
+				manager.EXPECT().BranchReport(gomock.Any(), rm.BranchReportParam{
+					BranchType: branch.BranchTypeXA, Xid: "pool-rollback", BranchId: 123,
+					Status: branch.BranchStatusPhaseoneFailed,
+				}).Return(nil),
+				first.EXPECT().Close().DoAndReturn(func() error { close(closed); return nil }),
+			)
+
+			ctx, cancel := context.WithCancel(tm.InitSeataContext(context.Background()))
+			defer cancel()
+			tm.SetXID(ctx, "pool-rollback")
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			if tt.cancel {
+				cancel()
+			} else {
+				assert.ErrorIs(t, tx.Rollback(), rollbackErr)
+			}
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("database/sql did not close the connection after rollback failed")
+			}
+			assert.ErrorIs(t, tx.Rollback(), sql.ErrTxDone)
+
+			next, err := db.Conn(context.Background())
+			require.NoError(t, err)
+			defer next.Close()
+			require.NoError(t, next.Raw(func(conn interface{}) error {
+				assert.Same(t, second, conn.(*XAConn).targetConn)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestXAConn_Rollback_ConsecutivePooledBranches(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	physicalConn := mock.NewMockTestDriverConn(ctrl)
+	physicalConn.EXPECT().Close().Return(nil)
+	db, manager := newXARollbackTestPool(t, ctrl, false, physicalConn)
+
+	var calls []*gomock.Call
+	for _, branchID := range []int64{123, 124} {
+		if branchID == 124 {
+			calls = append(calls, physicalConn.EXPECT().ResetSession(gomock.Any()).Return(nil))
+		}
+		xid := XaIdBuild("pool-reuse", uint64(branchID)).String()
+		calls = append(calls,
+			manager.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(branchID, nil),
+			physicalConn.EXPECT().ExecContext(gomock.Any(), "XA START '"+xid+"'", gomock.Any()).Return(driver.ResultNoRows, nil),
+			physicalConn.EXPECT().ExecContext(gomock.Any(), "XA END '"+xid+"'", gomock.Any()).Return(driver.ResultNoRows, nil),
+			physicalConn.EXPECT().ExecContext(gomock.Any(), "XA ROLLBACK '"+xid+"'", gomock.Any()).Return(driver.ResultNoRows, nil),
+			manager.EXPECT().BranchReport(gomock.Any(), rm.BranchReportParam{
+				BranchType: branch.BranchTypeXA, Xid: "pool-reuse", BranchId: branchID,
+				Status: branch.BranchStatusPhaseoneFailed,
+			}).Return(nil),
+		)
+	}
+	gomock.InOrder(calls...)
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, "pool-reuse")
+	for i := 0; i < 2; i++ {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+	}
+	assert.Equal(t, 1, db.Stats().Idle)
 }
 
 func TestXAConn_ExecContext_AutoCommitReportsPhaseOneDone(t *testing.T) {
@@ -1092,20 +1649,321 @@ func TestXAConn_BeginTx_DoesNotStartPhysicalTx(t *testing.T) {
 
 	xaTx, ok := tx.(*XATx)
 	if assert.True(t, ok) {
-		_, noop := xaTx.tx.target.(xaBranchTx)
-		assert.True(t, noop)
+		_, sentinel := xaTx.tx.target.(xaBranchTx)
+		assert.True(t, sentinel)
 	}
 
 	err = tx.Rollback()
 	assert.NoError(t, err)
 }
 
-func TestXABranchTx_CommitRollbackFailFast(t *testing.T) {
-	branchTx := xaBranchTx{}
+func TestXATx_Commit_DrivesXAFirstPhaseLifecycle(t *testing.T) {
+	ctrl, db, _, _ := initXAConnTestResource(t)
+	defer func() {
+		simulateExecContextError = nil
+		xaConnTimeout = 0
+		CleanTxHooks()
+		_ = db.Close()
+		ctrl.Finish()
+	}()
 
-	err := branchTx.Commit()
-	assert.ErrorIs(t, err, errXABranchLifecycleManaged)
+	xaConnTimeout = time.Hour
 
-	err = branchTx.Rollback()
-	assert.ErrorIs(t, err, errXABranchLifecycleManaged)
+	var queries []string
+	simulateExecContextError = func(query string) error {
+		queries = append(queries, query)
+		return nil
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, uuid.NewString())
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+
+	_, err = tx.ExecContext(context.Background(), "SELECT * FROM user")
+	require.NoError(t, err)
+
+	err = tx.Commit()
+	require.NoError(t, err)
+
+	assert.Contains(t, strings.Join(queries, "\n"), "XA START")
+	assert.Contains(t, strings.Join(queries, "\n"), "XA END")
+	assert.Contains(t, strings.Join(queries, "\n"), "XA PREPARE")
+}
+
+func TestXATx_Commit_ReturnsBranchReportErrorAfterSuccessfulPrepare(t *testing.T) {
+	reportErr := errors.New("branch report failed")
+	ctrl, db, reportCnt := initXAConnTestResourceWithBranchReport(t, 11, reportErr)
+	defer func() {
+		simulateExecContextError = nil
+		xaConnTimeout = 0
+		CleanTxHooks()
+		_ = db.Close()
+		ctrl.Finish()
+	}()
+
+	xaConnTimeout = time.Hour
+
+	var queries []string
+	simulateExecContextError = func(query string) error {
+		queries = append(queries, query)
+		return nil
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, uuid.NewString())
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+
+	_, err = tx.ExecContext(context.Background(), "SELECT * FROM user")
+	require.NoError(t, err)
+
+	err = tx.Commit()
+	require.ErrorIs(t, err, reportErr)
+
+	queryLog := strings.Join(queries, "\n")
+	assert.Contains(t, queryLog, "XA START")
+	assert.Contains(t, queryLog, "XA END")
+	assert.Contains(t, queryLog, "XA PREPARE")
+	assert.NotContains(t, queryLog, "XA ROLLBACK")
+	assert.Greater(t, atomic.LoadInt32(reportCnt), int32(0))
+}
+
+func TestXAConn_ExecContext_ReturnsXAFirstPhaseCommitError(t *testing.T) {
+	ctrl, db, _, _ := initXAConnTestResource(t)
+	defer func() {
+		simulateExecContextError = nil
+		xaConnTimeout = 0
+		CleanTxHooks()
+		_ = db.Close()
+		ctrl.Finish()
+	}()
+
+	xaConnTimeout = time.Hour
+
+	prepareErr := errors.New("prepare failed")
+	var queries []string
+	simulateExecContextError = func(query string) error {
+		queries = append(queries, query)
+		if strings.HasPrefix(strings.ToUpper(query), "XA PREPARE") {
+			return prepareErr
+		}
+		return nil
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, uuid.NewString())
+
+	_, err := db.ExecContext(ctx, "SELECT 1")
+	require.ErrorIs(t, err, prepareErr)
+	assert.Contains(t, strings.Join(queries, "\n"), "XA PREPARE")
+	assert.Contains(t, strings.Join(queries, "\n"), "XA ROLLBACK")
+}
+
+func TestXAConn_Commit_SetsPrepareTime(t *testing.T) {
+	branchStatusCache = gcache.New(1024).LRU().Expiration(time.Minute * 10).Build()
+	xaConnTimeout = time.Hour
+	defer func() {
+		xaConnTimeout = 0
+	}()
+
+	xaID := XaIdBuild("prepare-time-xid", 1)
+	conn := &XAConn{
+		Conn: &Conn{
+			res: &DBResource{dbType: types.DBTypeOracle},
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+		},
+		xaResource:         &fakeXAResource{},
+		xaBranchXid:        xaID,
+		xaActive:           true,
+		branchRegisterTime: time.Now(),
+	}
+
+	beforeCommit := time.Now()
+	require.NoError(t, conn.Commit(context.Background()))
+
+	assert.False(t, conn.prepareTime.IsZero())
+	assert.False(t, conn.prepareTime.Before(beforeCommit))
+	assert.WithinDuration(t, time.Now(), conn.prepareTime, time.Second)
+}
+
+func TestXAConn_Commit_ReadOnlyMarksBranchCommitted(t *testing.T) {
+	branchStatusCache = gcache.New(1024).LRU().Expiration(time.Minute * 10).Build()
+	xaConnTimeout = time.Hour
+	defer func() {
+		branchStatusCache = nil
+		xaConnTimeout = 0
+	}()
+
+	xaID := XaIdBuild("readonly-xid", 1)
+	targetTx := &countingDriverTx{}
+	dbResource := &DBResource{
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+	fakeResource := &fakeXAResource{prepareErr: xa.ErrXAReadOnly}
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    dbResource,
+			dbType: types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+		},
+		tx:                 &Tx{target: targetTx},
+		xaResource:         fakeResource,
+		xaBranchXid:        xaID,
+		xaActive:           true,
+		branchRegisterTime: time.Now(),
+		isConnKept:         true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), conn))
+
+	require.NoError(t, conn.Commit(context.Background()))
+
+	status, err := branchStatus(xaID.String())
+	require.NoError(t, err)
+	assert.EqualValues(t, branch.BranchStatusPhasetwoCommitted, status)
+	assert.Equal(t, []int{xa.TMSuccess}, fakeResource.endFlags)
+	assert.Empty(t, fakeResource.rollbackXIDs)
+	assert.Equal(t, 1, targetTx.commitCalls)
+	assert.Equal(t, 0, targetTx.rollbackCalls)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.False(t, conn.xaActive)
+	assert.Nil(t, conn.xaBranchXid)
+}
+
+func TestXAConn_Rollback_UsesTMSuccessForOracle(t *testing.T) {
+	xaID := XaIdBuild("oracle-rollback-xid", 1)
+	targetTx := &countingDriverTx{}
+	fakeResource := &fakeXAResource{}
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    &DBResource{dbType: types.DBTypeOracle},
+			dbType: types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:      xaID.GetGlobalXid(),
+				BranchID: xaID.GetBranchId(),
+			},
+		},
+		tx:          &Tx{target: targetTx},
+		xaResource:  fakeResource,
+		xaBranchXid: xaID,
+		xaActive:    true,
+	}
+
+	require.NoError(t, conn.Rollback(context.Background()))
+	assert.Equal(t, []int{xa.TMSuccess}, fakeResource.endFlags)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+	assert.Equal(t, 0, targetTx.commitCalls)
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+}
+
+func TestXAConn_Rollback_RollsBackOracleTargetTxWhenEndFails(t *testing.T) {
+	xaID := XaIdBuild("oracle-rollback-end-error-xid", 1)
+	endErr := errors.New("xa end failed")
+	targetTx := &countingDriverTx{}
+	dbResource := &DBResource{
+		dbType:       types.DBTypeOracle,
+		shouldBeHeld: true,
+	}
+	fakeResource := &fakeXAResource{endErr: endErr}
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    dbResource,
+			dbType: types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:      xaID.GetGlobalXid(),
+				BranchID: xaID.GetBranchId(),
+			},
+		},
+		tx:                &Tx{target: targetTx},
+		xaResource:        fakeResource,
+		xaErrorClassifier: &xa.OracleXAErrorClassifier{},
+		xaBranchXid:       xaID,
+		xaActive:          true,
+		isConnKept:        true,
+	}
+	require.NoError(t, dbResource.Hold(xaID.String(), conn))
+
+	err := conn.Rollback(context.Background())
+
+	require.ErrorIs(t, err, endErr)
+	require.ErrorContains(t, err, "failed to rollback xa branch on [oracle-rollback-end-error-xid] - [1]: xa end failed")
+	assert.Equal(t, []int{xa.TMSuccess}, fakeResource.endFlags)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+	assert.Equal(t, 0, targetTx.commitCalls)
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	_, ok := dbResource.Lookup(xaID.String())
+	assert.False(t, ok)
+	assert.Nil(t, conn.xaBranchXid)
+	assert.True(t, conn.autoCommit)
+}
+
+func TestXAConn_Rollback_UsesTMFailForNonOracle(t *testing.T) {
+	xaID := XaIdBuild("mysql-rollback-xid", 1)
+	targetTx := &countingDriverTx{}
+	fakeResource := &fakeXAResource{}
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    &DBResource{dbType: types.DBTypeMySQL},
+			dbType: types.DBTypeMySQL,
+			txCtx: &types.TransactionContext{
+				XID:      xaID.GetGlobalXid(),
+				BranchID: xaID.GetBranchId(),
+			},
+		},
+		tx:          &Tx{target: targetTx},
+		xaResource:  fakeResource,
+		xaBranchXid: xaID,
+		xaActive:    true,
+	}
+
+	require.NoError(t, conn.Rollback(context.Background()))
+	assert.Equal(t, []int{xa.TMFail}, fakeResource.endFlags)
+	assert.Equal(t, []string{xaID.String()}, fakeResource.rollbackXIDs)
+	assert.Equal(t, 0, targetTx.commitCalls)
+	assert.Equal(t, 0, targetTx.rollbackCalls)
+}
+
+func TestXATx_Rollback_DrivesXAEndAndRollback(t *testing.T) {
+	ctrl, db, _, _ := initXAConnTestResource(t)
+	defer func() {
+		simulateExecContextError = nil
+		xaConnTimeout = 0
+		CleanTxHooks()
+		_ = db.Close()
+		ctrl.Finish()
+	}()
+
+	var queries []string
+	simulateExecContextError = func(query string) error {
+		queries = append(queries, query)
+		return nil
+	}
+
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, uuid.NewString())
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+
+	_, err = tx.ExecContext(context.Background(), "SELECT * FROM user")
+	require.NoError(t, err)
+
+	err = tx.Rollback()
+	require.NoError(t, err)
+
+	assert.Contains(t, strings.Join(queries, "\n"), "XA START")
+	assert.Contains(t, strings.Join(queries, "\n"), "XA END")
+	assert.Contains(t, strings.Join(queries, "\n"), "XA ROLLBACK")
 }

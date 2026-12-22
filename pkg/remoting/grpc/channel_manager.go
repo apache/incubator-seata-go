@@ -30,6 +30,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/constant"
 	"seata.apache.org/seata-go/v2/pkg/discovery"
 	grpc2 "seata.apache.org/seata-go/v2/pkg/integration/grpc"
+	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	"seata.apache.org/seata-go/v2/pkg/remoting/config"
 	"seata.apache.org/seata-go/v2/pkg/remoting/grpc/pb"
 	"seata.apache.org/seata-go/v2/pkg/remoting/loadbalance"
@@ -224,9 +225,10 @@ func (g *ChannelManager) startGrpcChannel(instance *discovery.ServiceInstance, e
 		g.deleteChannelStart(addr, entry)
 		return
 	}
-	if err = g.registerTm(addr); err != nil {
+	if err = g.registerTm(addr, channel); err != nil {
 		log.Errorf("%v", err)
 		g.releaseChannelByAddr(addr)
+		return
 	}
 }
 
@@ -293,7 +295,7 @@ func (g *ChannelManager) initChannel(channel *Channel) (*Channel, error) {
 	return channel, nil
 }
 
-func (g *ChannelManager) registerTm(addr string) error {
+func (g *ChannelManager) registerTm(addr string, channel *Channel) error {
 	conf := config.GetSeataConfig()
 
 	request := &pb.RegisterTMRequestProto{
@@ -304,7 +306,7 @@ func (g *ChannelManager) registerTm(addr string) error {
 			TransactionServiceGroup: conf.TxServiceGroup,
 		},
 	}
-	err := GetGrpcRemotingClient().SendAsyncRequest(request)
+	err := GetGrpcRemotingClient().SendAsyncRequestOnChannel(request, channel)
 	if err != nil {
 		g.releaseChannelByAddr(addr)
 		return fmt.Errorf("register TM error: {%#v}", err.Error())
@@ -360,6 +362,16 @@ func (g *ChannelManager) isChannelSelectable(channels *sync.Map, channel *Channe
 }
 
 func (g *ChannelManager) getXid(msg interface{}) string {
+	// SendSync / SendAsync hand over the whole message.RpcMessage, while the
+	// selection key lives in the body. Unwrap it so consistent hashing sees the
+	// real transaction key instead of a value shared by every request.
+	if rpcMsg, ok := msg.(message.RpcMessage); ok {
+		msg = rpcMsg.Body
+	}
+	if msg == nil {
+		return ""
+	}
+
 	switch tmpMsg := msg.(type) {
 	case *pb.AbstractGlobalEndRequestProto:
 		return tmpMsg.Xid

@@ -20,6 +20,8 @@ package parser
 import (
 	"os"
 	"testing"
+
+	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/state"
 )
 
 func readFileContent(filePath string) (string, error) {
@@ -86,9 +88,42 @@ func TestParseServiceTaskForSimpleStateMachine(t *testing.T) {
 				t.Error("read file fail: " + err.Error())
 				return
 			}
-			_, err = parser.Parse(content)
+			machine, err := parser.Parse(content)
 			if err != nil {
-				t.Error("parse fail: " + err.Error())
+				t.Fatal("parse fail: " + err.Error())
+			}
+			task := machine.States()["FirstMatchState"].(*state.ServiceTaskStateImpl)
+			if got := task.Retry()[0].BackoffRate(); got != 1.5 {
+				t.Errorf("BackoffRate = %v, want 1.5", got)
+			}
+		})
+	}
+}
+
+func TestParseRetryBackoffRate(t *testing.T) {
+	tests := []struct {
+		name    string
+		fields  map[string]interface{}
+		want    float64
+		wantErr bool
+	}{
+		{"legacy", map[string]interface{}{"BackoffInterval": 2}, 2, false},
+		{"precedence", map[string]interface{}{"BackoffRate": 1.5, "BackoffInterval": 2}, 1.5, false},
+		{"explicit zero", map[string]interface{}{"BackoffRate": 0, "BackoffInterval": 2}, 0, false},
+		{"invalid rate", map[string]interface{}{"BackoffRate": "invalid", "BackoffInterval": 2}, 0, true},
+		{"omitted", map[string]interface{}{}, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			retries, err := NewAbstractTaskStateParser().parseRetries("task", []interface{}{tt.fields})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseRetries error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got := retries[0].BackoffRate(); got != tt.want {
+				t.Errorf("BackoffRate = %v, want %v", got, tt.want)
 			}
 		})
 	}

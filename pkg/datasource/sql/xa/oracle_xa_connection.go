@@ -97,8 +97,6 @@ const (
 	WHERE FORMATID = :format_id`
 )
 
-var ErrXAReadOnly = errors.New("Oracle XA branch is read-only")
-
 func init() {
 	RegisterXAResourceFactory(types.DBTypeOracle, &oracleXAResourceFactory{})
 }
@@ -151,10 +149,10 @@ func (c *OracleXAErrorClassifier) IsAlreadyEnded(err error) bool {
 
 // OracleXAConn implements XAResource for Oracle through the DBMS_XA PL/SQL
 // package. Every call uses the wrapped physical connection so the session
-// association created by XA_START remains attached to application SQL.
+// association created by XA_START remains attached to application SQL. The
+// shared Conn/XAConn lifecycle owns the native go-ora target transaction.
 type OracleXAConn struct {
 	driver.Conn
-	driverTx driver.Tx
 }
 
 func (c *OracleXAConn) Start(ctx context.Context, xid string, flags int) error {
@@ -165,13 +163,7 @@ func (c *OracleXAConn) Start(ctx context.Context, xid string, flags int) error {
 	if _, err := parseOracleXID(xid); err != nil {
 		return fmt.Errorf("oracle xa start: %w", err)
 	}
-	if err := c.disableDriverAutoCommit(); err != nil {
-		return fmt.Errorf("oracle xa start: disable driver auto-commit: %w", err)
-	}
 	if err := c.callXA(ctx, "start", xid, flags, false); err != nil {
-		if resetErr := c.restoreDriverAutoCommit(false); resetErr != nil {
-			return errors.Join(err, fmt.Errorf("restore driver auto-commit after XA_START failure: %w", resetErr))
-		}
 		return err
 	}
 	return nil
@@ -191,52 +183,7 @@ func (c *OracleXAConn) End(ctx context.Context, xid string, flags int) error {
 	if err != nil && !(&OracleXAErrorClassifier{}).IsAlreadyEnded(err) {
 		return err
 	}
-	if resetErr := c.restoreDriverAutoCommit(true); resetErr != nil {
-		if err != nil {
-			return errors.Join(err, fmt.Errorf("restore driver auto-commit after XA_END: %w", resetErr))
-		}
-		return fmt.Errorf("restore driver auto-commit after XA_END: %w", resetErr)
-	}
 	return err
-}
-
-// disableDriverAutoCommit uses the Oracle driver's native transaction switch
-// without issuing SQL. Oracle must not receive a local COMMIT while its session
-// is associated with an XA branch; the normal XA lifecycle owns that branch.
-func (c *OracleXAConn) disableDriverAutoCommit() error {
-	if c.driverTx != nil {
-		return errors.New("Oracle driver transaction is already active")
-	}
-	beginner, ok := c.Conn.(driver.ConnBeginTx)
-	if !ok {
-		return fmt.Errorf("Oracle driver connection %T does not support BeginTx", c.Conn)
-	}
-
-	// This transaction is only a go-ora auto-commit toggle. Its context must
-	// outlive database/sql's XA Tx context so it can restore the connection after
-	// XA_END, which may run during Tx.Commit after that context was canceled.
-	tx, err := beginner.BeginTx(context.Background(), driver.TxOptions{})
-	if err != nil {
-		return err
-	}
-	c.driverTx = tx
-	return nil
-}
-
-// restoreDriverAutoCommit completes the go-ora transaction toggle. When called
-// after XA_END, Oracle has detached the branch, so this local COMMIT only resets
-// the driver session's auto-commit mode and does not commit the XA branch.
-func (c *OracleXAConn) restoreDriverAutoCommit(commit bool) error {
-	if c.driverTx == nil {
-		return nil
-	}
-
-	tx := c.driverTx
-	c.driverTx = nil
-	if commit {
-		return tx.Commit()
-	}
-	return tx.Rollback()
 }
 
 func (c *OracleXAConn) XAPrepare(ctx context.Context, xid string) error {
@@ -254,9 +201,6 @@ func (c *OracleXAConn) Commit(ctx context.Context, xid string, onePhase bool) er
 	if err != nil {
 		return err
 	}
-	if resetErr := c.restoreDriverAutoCommit(true); resetErr != nil {
-		return fmt.Errorf("restore driver auto-commit after XA_COMMIT: %w", resetErr)
-	}
 	return nil
 }
 
@@ -269,9 +213,6 @@ func (c *OracleXAConn) Rollback(ctx context.Context, xid string) error {
 	}
 	if err != nil {
 		return err
-	}
-	if resetErr := c.restoreDriverAutoCommit(true); resetErr != nil {
-		return fmt.Errorf("restore driver auto-commit after XA_ROLLBACK: %w", resetErr)
 	}
 	return nil
 }

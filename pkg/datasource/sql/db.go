@@ -118,6 +118,10 @@ type DBResource struct {
 	metaCache    datasource.TableMetaCache
 	shouldBeHeld bool
 	keeper       sync.Map // xaBranchID -> *XAConn
+	// keeperMu serializes keeper reclamation with phase-2 XA operations so a
+	// prepared connection is never force-closed while it is being committed or
+	// rolled back.
+	keeperMu sync.Mutex
 }
 
 func (db *DBResource) GetResourceGroupId() string {
@@ -125,10 +129,11 @@ func (db *DBResource) GetResourceGroupId() string {
 }
 
 func (db *DBResource) init() {
-	// Oracle's server version is not used by XA resource handling. Avoid the
-	// MySQL/PostgreSQL SELECT VERSION() probe, which is not valid Oracle SQL,
-	// and keep sql.Open lazy for Oracle applications.
 	if db.dbType == types.DBTypeOracle {
+		db.shouldBeHeld = true
+		return
+	}
+	if db.dbType != types.DBTypeMySQL && db.dbType != types.DBTypeMARIADB {
 		return
 	}
 

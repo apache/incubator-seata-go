@@ -196,11 +196,15 @@ func (a *AbstractTaskStateParser) parseRetries(stateName string, retryInterfaces
 		}
 		retry.SetMaxAttempt(maxAttempts)
 
-		backoffInterval, err := a.GetFloat64OrDefault(stateName, retryMap, "BackoffInterval", 0)
+		backoffKey := "BackoffRate"
+		if _, exists := retryMap[backoffKey]; !exists {
+			backoffKey = "BackoffInterval"
+		}
+		backoffRate, err := a.GetFloat64OrDefault(stateName, retryMap, backoffKey, 0)
 		if err != nil {
 			return nil, err
 		}
-		retry.SetBackoffRate(backoffInterval)
+		retry.SetBackoffRate(backoffRate)
 
 		intervalSeconds, err := a.GetFloat64OrDefault(stateName, retryMap, "IntervalSeconds", 0)
 		if err != nil {

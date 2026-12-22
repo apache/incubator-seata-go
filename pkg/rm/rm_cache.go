@@ -18,10 +18,13 @@
 package rm
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
+	"seata.apache.org/seata-go/v2/pkg/protocol/connection"
 )
 
 var (
@@ -58,4 +61,77 @@ func (d *ResourceManagerCache) GetResourceManager(branchType branch.BranchType) 
 		panic(fmt.Sprintf("No ResourceManagerCache for BranchType: %v", branchType))
 	}
 	return rm.(ResourceManager)
+}
+
+// RegisterCachedResources re-registers all resources with their resource managers.
+// It is used after a remoting session is recreated because TC loses the old
+// resource-to-session association when the connection closes.
+//
+// When the active RMRemoting supports connection-aware registration, resources
+// are registered through conn. Otherwise it falls back to each resource
+// manager's default RegisterResource path.
+func (d *ResourceManagerCache) RegisterCachedResources(conn connection.Connection) error {
+	var registrationErrs []error
+
+	rmRemoting, connectionAware := GetRMRemotingInstance().(ConnectionAwareRMRemoting)
+	connectionAware = connectionAware && !isNilInterface(rmRemoting)
+
+	d.resourceManagerMap.Range(func(_, value interface{}) bool {
+		resourceManager, ok := value.(ResourceManager)
+		if !ok || isNilInterface(resourceManager) {
+			registrationErrs = append(registrationErrs, fmt.Errorf("invalid resource manager cache entry: %T", value))
+			return true
+		}
+
+		replayer, replayAware := resourceManager.(interface {
+			PrepareResourceReplay(func(Resource) error) func()
+			ReregisterResource(Resource) error
+		})
+		register := resourceManager.RegisterResource
+		if replayAware {
+			register = replayer.ReregisterResource
+		}
+		if connectionAware {
+			register = func(resource Resource) error {
+				return rmRemoting.RegisterResourceOnConnection(resource, conn)
+			}
+		}
+		if replayAware {
+			defer replayer.PrepareResourceReplay(register)()
+		}
+
+		resources := resourceManager.GetCachedResources()
+		if resources == nil {
+			return true
+		}
+		resources.Range(func(_, resourceValue interface{}) bool {
+			resource, ok := resourceValue.(Resource)
+			if !ok || isNilInterface(resource) {
+				registrationErrs = append(registrationErrs, fmt.Errorf("invalid cached resource: %T", resourceValue))
+				return true
+			}
+			// TODO: Merge resource IDs into one RegisterRMRequest to avoid one RPC round-trip per resource.
+			if err := register(resource); err != nil {
+				registrationErrs = append(registrationErrs, err)
+			}
+			return true
+		})
+		return true
+	})
+
+	return errors.Join(registrationErrs...)
+}
+
+func isNilInterface(value interface{}) bool {
+	if value == nil {
+		return true
+	}
+
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
