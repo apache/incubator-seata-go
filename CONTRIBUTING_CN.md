@@ -31,6 +31,8 @@
 
 ## 报告一般问题
 
+如果怀疑发现了安全漏洞，请通过[ASF 的漏洞报告渠道](https://www.apache.org/security/#reporting-a-vulnerability)私下联系安全团队。公开 issue 适用于普通缺陷。
+
 老实说我们把每一个 seata-go 用户都视为非常善良的贡献者。在体验了 seata-go 之后，您可能会对项目有一些反馈。然后随时通过 [NEW ISSUE](https://github.com/apache/incubator-seata-go/issues/new/choose)打开一个问题。
 
 因为我们在一个分布式的方式合作项目 seata-go，我们欣赏写得很好的，详细的，准确的问题报告。为了让沟通更高效，我们希望每个人都可以搜索您的问题是否在搜索列表中。如果您发现它存在，请在现有问题下的评论中添加您的详细信息，而不是打开一个全新的问题。
@@ -80,45 +82,19 @@
 
 ### 工作区准备
 
-为了提出 PR，我们假设你已经注册了一个 GitHub ID。然后您可以通过以下步骤完成准备工作：
+在 GitHub 上 fork [apache/incubator-seata-go](https://github.com/apache/incubator-seata-go)。克隆自己的 fork，并将 Apache 仓库添加为上游。把下面的 YOUR-LOGIN 替换为你的 GitHub 用户名。
 
-1. **FORK** seata-go 到您的存储库。要完成这项工作，您只需单击 [apache/seata-go](https://github.com/apache/incubator-seata-go) 主页右侧的 Fork 按钮。然后你将在 中得到你的存储库`https://github.com/<your-username>/seata-go`，其中 your-username 是你的 GitHub 用户名。
-
-2. **克隆** 您自己的存储库以在本地开发. 用于 `git clone git@github.com:<your-username>/seata-go.git` 将存储库克隆到本地计算机。 然后您可以创建新分支来完成您希望进行的更改。
-
-3. **设置远程** 将上游设置为 `git@github.com:apache/seata-go.git` 使用以下两个命令：
-
-```bash
-git remote add upstream git@github.com:apache/seata-go.git
-git remote set-url --push upstream no-pushing
+```sh
+git clone https://github.com/YOUR-LOGIN/incubator-seata-go.git
+cd incubator-seata-go
+git remote add upstream https://github.com/apache/incubator-seata-go.git
+git fetch upstream
+git switch -c my-change upstream/master
 ```
-
-使用此远程设置，您可以像这样检查您的 git 远程配置：
-
-```shell
-$ git remote -v
-origin     git@github.com:<your-username>/seata-go.git (fetch)
-origin     git@github.com:<your-username>/seata-go.git (push)
-upstream   git@github.com:apache/seata-go.git (fetch)
-upstream   no-pushing (push)
-```
-
-添加这个，我们可以轻松地将本地分支与上游分支同步。
 
 ### 分支定义
 
-现在我们假设通过拉取请求的每个贡献都是针对 seata-go 中的 [开发分支](https://github.com/apache/incubator-seata-go/tree/master) 。在贡献之前，请注意分支定义会很有帮助。
-
-作为贡献者，请再次记住，通过拉取请求的每个贡献都是针对分支开发的。而在 seata-go 项目中，还有其他几个分支，我们一般称它们为 release 分支（如0.6.0、0.6.1）、feature 分支、hotfix 分支和 master 分支。
-
-当正式发布一个版本时，会有一个发布分支并以版本号命名。
-
-在发布之后，我们会将发布分支的提交合并到主分支中。
-
-当我们发现某个版本有 bug 时，我们会决定在以后的版本中修复它，或者在特定的 hotfix 版本中修复它。当我们决定修复 hotfix 版本时，我们会根据对应的 release 分支 checkout hotfix 分支，进行代码修复和验证，合并到 develop 分支和 master 分支。
-
-对于较大的功能，我们将拉出功能分支进行开发和验证。
-
+向 [apache/incubator-seata-go 的 master 分支](https://github.com/apache/incubator-seata-go/tree/master)提交针对本仓库的拉取请求。
 
 ### 提交规则
 
@@ -159,7 +135,7 @@ git config --get user.name
 git config --get user.email
 ```
 
-* 提交pr时，请在'changes/'文件夹下的dev.md文件中添加当前更改的简要说明
+* 在 PR 模板的 `release-note` 中填写分类、一行英文说明（`en`）和一行中文说明（`zh`）。无需发布说明时填写 `NONE`。修改 `changes/` 下文件的 PR 将被禁止合并。
 
 
 另外，在代码变更部分，我们建议所有贡献者阅读 seata-go 的 [代码风格](#代码风格)。
@@ -178,6 +154,9 @@ sh goimports.sh
 ### PR说明
 
 PR 是更改 seata-go 项目文件的唯一方法。为了帮助审查人更好地理解你的目的，PR 描述不能太详细。我们鼓励贡献者遵循 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md) 来完成拉取请求。
+
+合并到 `master` 后，CI 会更新置顶的 **Unreleased changelog** Issue，并提供 `dev.md` 和 `dev_zh.md` 下载。自动记录从工作流启用后开始，收录最近一次非预发布的 GitHub Release 之后合入的 PR。原有手写日志保存在 [changes/](./changes/)。
+如需更正条目，可以编辑对应已合并 PR 的发布说明，再在 `master` 上重新运行 **Unreleased changelog**。
 
 ## 测试用例贡献
 

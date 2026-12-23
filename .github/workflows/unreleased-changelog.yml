@@ -1,0 +1,67 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Unreleased changelog
+
+on:
+  push:
+    branches: [master]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master' || (github.event_name == 'release' && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: unreleased-changelog
+      cancel-in-progress: false
+    steps:
+      # Rebuild from the current master even when a previous run is retried.
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Generate both Markdown files
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/changelog').generate(github, context)
+      - name: Upload Markdown files
+        id: markdown
+        uses: actions/upload-artifact@v4
+        with:
+          name: unreleased-changelog
+          path: |
+            ${{ runner.temp }}/changelog/dev.md
+            ${{ runner.temp }}/changelog/dev_zh.md
+          if-no-files-found: error
+          overwrite: true
+      - name: Update the pinned issue
+        if: ${{ !github.event.repository.fork || github.event_name == 'workflow_dispatch' }}
+        uses: actions/github-script@v8
+        env:
+          ARTIFACT_URL: ${{ steps.markdown.outputs.artifact-url }}
+        with:
+          script: |
+            const url = await require('./.github/scripts/changelog').publish(github, context.repo)
+            await core.summary.addLink('Unreleased changelog', url).write()

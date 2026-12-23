@@ -1,20 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.  See the NOTICE file distributed with
- * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to You under the Apache License, Version 2.0
- * (the "License"); you may not use this file except in compliance with
- * the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 // Copyright 2016 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
@@ -77,7 +60,8 @@ func CtxDriverQuery(ctx context.Context, queryerCtx driver.QueryerContext, query
 	return queryer.Query(query, dargs)
 }
 
-func ctxDriverStmtExec(ctx context.Context, si driver.Stmt, nvdargs []driver.NamedValue) (driver.Result, error) {
+// CtxDriverStmtExec executes a prepared driver statement with the given context.
+func CtxDriverStmtExec(ctx context.Context, si driver.Stmt, nvdargs []driver.NamedValue) (driver.Result, error) {
 	if siCtx, is := si.(driver.StmtExecContext); is {
 		return siCtx.ExecContext(ctx, nvdargs)
 	}
@@ -94,7 +78,8 @@ func ctxDriverStmtExec(ctx context.Context, si driver.Stmt, nvdargs []driver.Nam
 	return si.Exec(dargs)
 }
 
-func ctxDriverStmtQuery(ctx context.Context, si driver.Stmt, nvdargs []driver.NamedValue) (driver.Rows, error) {
+// CtxDriverStmtQuery queries a prepared driver statement with the given context.
+func CtxDriverStmtQuery(ctx context.Context, si driver.Stmt, nvdargs []driver.NamedValue) (driver.Rows, error) {
 	if siCtx, is := si.(driver.StmtQueryContext); is {
 		return siCtx.QueryContext(ctx, nvdargs)
 	}
@@ -177,7 +162,7 @@ func CtxDriverExecWithPrepareFallback(ctx context.Context, conn driver.Conn, que
 	}
 	defer stmt.Close()
 
-	return ctxDriverStmtExec(ctx, stmt, args)
+	return CtxDriverStmtExec(ctx, stmt, args)
 }
 
 func CtxDriverQueryWithPrepareFallback(ctx context.Context, conn driver.Conn, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -207,7 +192,7 @@ func CtxDriverQueryWithPrepareFallback(ctx context.Context, conn driver.Conn, qu
 		return nil, err
 	}
 
-	rows, err := ctxDriverStmtQuery(ctx, stmt, args)
+	rows, err := CtxDriverStmtQuery(ctx, stmt, args)
 	if err != nil {
 		_ = stmt.Close()
 		return nil, err

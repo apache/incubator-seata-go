@@ -118,6 +118,10 @@ type DBResource struct {
 	metaCache    datasource.TableMetaCache
 	shouldBeHeld bool
 	keeper       sync.Map // xaBranchID -> *XAConn
+	// keeperMu serializes keeper reclamation with phase-2 XA operations so a
+	// prepared connection is never force-closed while it is being committed or
+	// rolled back.
+	keeperMu sync.Mutex
 }
 
 func (db *DBResource) GetResourceGroupId() string {
@@ -125,6 +129,14 @@ func (db *DBResource) GetResourceGroupId() string {
 }
 
 func (db *DBResource) init() {
+	if db.dbType == types.DBTypeOracle {
+		db.shouldBeHeld = true
+		return
+	}
+	if db.dbType != types.DBTypeMySQL && db.dbType != types.DBTypeMARIADB {
+		return
+	}
+
 	ctx := context.Background()
 	conn, err := db.connector.Connect(ctx)
 	if err != nil {

@@ -30,6 +30,8 @@ It is warmly welcomed if you have interest to hack on seata-go. First, we encour
 
 ## Reporting general issues
 
+For a suspected security vulnerability, contact the security team privately through the [ASF vulnerability reporting process](https://www.apache.org/security/#reporting-a-vulnerability). Use the public issue tracker for ordinary bugs.
+
 To be honest, we regard every user of seata-go as a very kind contributor. After experiencing seata-go, you may have some feedback for the project. Then feel free to open an issue via [NEW ISSUE](https://github.com/apache/incubator-seata-go/issues/new/choose).
 
 Since we collaborate project seata-go in a distributed way, we appreciate **WELL-WRITTEN**, **DETAILED**, **EXPLICIT** issue reports. To make the communication more efficient, we wish everyone could search if your issue is an existing one in the searching list. If you find it existing, please add your details in comments under the existing issue instead of opening a brand new one.
@@ -79,45 +81,19 @@ Since you are ready to improve seata-go with a PR, we suggest you could take a l
 
 ### Workspace Preparation
 
-To put forward a PR, we assume you have registered a GitHub ID. Then you could finish the preparation in the following steps:
+Fork [apache/incubator-seata-go](https://github.com/apache/incubator-seata-go) on GitHub. Clone your fork and add the Apache repository as its upstream. Replace YOUR-LOGIN with your GitHub username.
 
-1. **FORK** seata-go to your repository. To make this work, you just need to click the button Fork in right-left of [seata/seata](https://github.com/apache/incubator-seata-go) main page. Then you will end up with your repository in `https://github.com/<your-username>/seata-go`, in which `your-username` is your GitHub username.
-
-1. **CLONE** your own repository to develop locally. Use `git clone git@github.com:<your-username>/seata-go.git` to clone repository to your local machine. Then you can create new branches to finish the change you wish to make.
-
-1. **Set Remote** upstream to be `git@github.com:apache/seata-go.git` using the following two commands:
-
-```bash
-git remote add upstream git@github.com:apache/seata-go.git
-git remote set-url --push upstream no-pushing
+```sh
+git clone https://github.com/YOUR-LOGIN/incubator-seata-go.git
+cd incubator-seata-go
+git remote add upstream https://github.com/apache/incubator-seata-go.git
+git fetch upstream
+git switch -c my-change upstream/master
 ```
-
-With this remote setting, you can check your git remote configuration like this:
-
-```shell
-$ git remote -v
-origin     git@github.com:<your-username>/seata-go.git (fetch)
-origin     git@github.com:<your-username>/seata-go.git (push)
-upstream   git@github.com:apache/seata-go.git (fetch)
-upstream   no-pushing (push)
-```
-
-Adding this, we can easily synchronize local branches with upstream branches.
 
 ### Branch Definition
 
-Right now we assume every contribution via pull request is for [branch develop](https://github.com/apache/incubator-seata-go/tree/master) in seata-go. Before contributing, be aware of branch definition would help a lot.
-
-As a contributor, keep in mind again that every contribution via pull request is for branch develop. While in project seata-go, there are several other branches, we generally call them release branches(such as 0.6.0,0.6.1), feature branches, hotfix branches and master branch.
-
-When officially releasing a version, there will be a release branch and named with the version number. 
-
-After the release, we will merge the commit of the release branch into the master branch.
-
-When we find that there is a bug in a certain version, we will decide to fix it in a later version or fix it in a specific hotfix version. When we decide to fix the hotfix version, we will checkout the hotfix branch based on the corresponding release branch, perform code repair and verification, and merge it into the develop branch and the master branch.
-
-For larger features, we will pull out the feature branch for development and verification.
-
+Open your pull request against [the master branch of apache/incubator-seata-go](https://github.com/apache/incubator-seata-go/tree/master).
 
 ### Commit Rules
 
@@ -158,7 +134,7 @@ git config --get user.name
 git config --get user.email
 ```
 
-* when submitting pr, please add a brief description of the current changes to the dev.md file under the 'changes/' folder
+* Fill in the PR template's `release-note` block with a type and one line each in English (`en`) and Chinese (`zh`), or enter `NONE` for changes without a release note. PRs that modify `changes/` cannot merge.
 
 
 In addition, in the code change part, we suggest that all contributors should read the [code style of seata-go](#code-style).
@@ -177,6 +153,9 @@ sh goimports.sh
 ### PR Description
 
 PR is the only way to make change to seata-go project files. To help reviewers better get your purpose, PR description could not be too detailed. We encourage contributors to follow the [PR template](./.github/PULL_REQUEST_TEMPLATE.md) to finish the pull request.
+
+After a merge to `master`, CI updates the pinned **Unreleased changelog** issue and uploads `dev.md` and `dev_zh.md` together. Notes start when the workflow is enabled and cover PRs since the latest published non-prerelease GitHub release. Earlier handwritten notes remain in [changes/](./changes/).
+To correct an entry, edit its merged PR's release note and rerun **Unreleased changelog** on `master`.
 
 ## Test case contribution
 

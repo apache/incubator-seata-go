@@ -27,6 +27,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/constant"
 	"seata.apache.org/seata-go/v2/pkg/protocol/codec"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
+	"seata.apache.org/seata-go/v2/pkg/remoting"
 	"seata.apache.org/seata-go/v2/pkg/remoting/processor"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
@@ -63,11 +64,15 @@ func (g *gettyClientHandler) OnOpen(session getty.Session) error {
 			ApplicationId:           seataConfig.ApplicationID,
 			TransactionServiceGroup: seataConfig.TxServiceGroup,
 		}}
-		err := GetGettyRemotingClient().SendAsyncRequest(request)
+		err := GetGettyRemotingClient().SendAsyncRequestOnSession(request, session)
 		if err != nil {
 			log.Errorf("OnOpen error: {%#v}", err.Error())
 			sessionManager.releaseSession(session)
 			return
+		}
+		if err := remoting.RunSessionOpenHooks(session); err != nil {
+			log.Errorf("register cached RM resources error: {%v}", err)
+			sessionManager.releaseSession(session)
 		}
 	}()
 
