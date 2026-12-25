@@ -19,7 +19,10 @@ package expr
 
 import (
 	"errors"
+	"fmt"
 	"strings"
+
+	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
 type ExpressionResolver interface {
@@ -35,6 +38,7 @@ type DefaultExpressionResolver struct {
 func (resolver *DefaultExpressionResolver) Expression(expressionStr string) Expression {
 	expressionStruct, err := parseExpressionStruct(expressionStr)
 	if err != nil {
+		log.Errorf("parse expression failed: %v", err)
 		return nil
 	}
 	expressionFactory := resolver.expressionFactoryManager.GetExpressionFactory(expressionStruct.typ)
@@ -68,6 +72,9 @@ func parseExpressionStruct(expressionStr string) (*ExpressionStruct, error) {
 	if eStruct.typeStart == -1 {
 		return nil, errors.New("invalid expression")
 	}
+	if eStruct.typeStart > 0 {
+		return nil, fmt.Errorf("invalid expression %q: must start with \"$\"", expressionStr)
+	}
 
 	dot := strings.Index(expressionStr, ".")
 	leftBracket := strings.Index(expressionStr, "{")
@@ -96,7 +103,12 @@ func parseExpressionStruct(expressionStr string) (*ExpressionStruct, error) {
 	eStruct.typ = expressionStr[eStruct.typeStart+1 : eStruct.typeEnd]
 
 	if isOldEvaluatorStyle {
-		eStruct.end = strings.Index(expressionStr, "}")
+		// Search after the opening brace, so that a "}" in the type is not taken as the end.
+		closing := strings.Index(expressionStr[eStruct.typeEnd:], "}")
+		if closing == -1 {
+			return nil, fmt.Errorf("invalid expression %q: missing closing brace", expressionStr)
+		}
+		eStruct.end = eStruct.typeEnd + closing
 	} else {
 		eStruct.end = len(expressionStr)
 	}
