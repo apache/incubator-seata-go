@@ -31,10 +31,10 @@ import (
 )
 
 func CreateInputParams(processContext process_ctrl.ProcessContext, expressionResolver expr.ExpressionResolver,
-	stateInstance *statelang.StateInstanceImpl, serviceTaskState *state.AbstractTaskState, variablesFrom any) []any {
+	stateInstance *statelang.StateInstanceImpl, serviceTaskState *state.AbstractTaskState, variablesFrom any) ([]any, error) {
 	inputAssignments := serviceTaskState.Input()
 	if len(inputAssignments) == 0 {
-		return inputAssignments
+		return inputAssignments, nil
 	}
 
 	inputExpressions := serviceTaskState.InputExpressions()
@@ -47,18 +47,25 @@ func CreateInputParams(processContext process_ctrl.ProcessContext, expressionRes
 			inputExpressions = make([]any, 0, len(inputAssignments))
 
 			for _, assignment := range inputAssignments {
-				inputExpressions = append(inputExpressions, CreateValueExpression(expressionResolver, assignment))
+				value, err := CreateValueExpression(expressionResolver, assignment)
+				if err != nil {
+					return nil, err
+				}
+				inputExpressions = append(inputExpressions, value)
 			}
+			serviceTaskState.SetInputExpressions(inputExpressions)
 		}
-		serviceTaskState.SetInputExpressions(inputExpressions)
 	}
 	inputValues := make([]any, 0, len(inputExpressions))
 	for _, valueExpression := range inputExpressions {
-		value := GetValue(valueExpression, variablesFrom, stateInstance)
+		value, err := GetValue(valueExpression, variablesFrom, stateInstance)
+		if err != nil {
+			return nil, err
+		}
 		inputValues = append(inputValues, value)
 	}
 
-	return inputValues
+	return inputValues, nil
 }
 
 func CreateOutputParams(config engine.StateMachineConfig, expressionResolver expr.ExpressionResolver,
@@ -76,68 +83,103 @@ func CreateOutputParams(config engine.StateMachineConfig, expressionResolver exp
 		if outputExpressions == nil {
 			outputExpressions = make(map[string]any, len(outputAssignments))
 			for key, value := range outputAssignments {
-				outputExpressions[key] = CreateValueExpression(expressionResolver, value)
+				resolved, err := CreateValueExpression(expressionResolver, value)
+				if err != nil {
+					return nil, err
+				}
+				outputExpressions[key] = resolved
 			}
+			serviceTaskState.SetOutputExpressions(outputExpressions)
 		}
-		serviceTaskState.SetOutputExpressions(outputExpressions)
 	}
 	outputValues := make(map[string]any, len(outputExpressions))
 	for paramName := range outputExpressions {
-		outputValues[paramName] = GetValue(outputExpressions[paramName], variablesFrom, nil)
+		value, err := GetValue(outputExpressions[paramName], variablesFrom, nil)
+		if err != nil {
+			return nil, err
+		}
+		outputValues[paramName] = value
 	}
 	return outputValues, nil
 }
 
-func CreateValueExpression(expressionResolver expr.ExpressionResolver, paramAssignment any) any {
+func CreateValueExpression(expressionResolver expr.ExpressionResolver, paramAssignment any) (any, error) {
 	switch v := paramAssignment.(type) {
 	case expr.Expression:
-		return v
+		return v, nil
 	case map[string]any:
 		paramMap := make(map[string]any, len(v))
 		for key, value := range v {
-			paramMap[key] = CreateValueExpression(expressionResolver, value)
+			resolved, err := CreateValueExpression(expressionResolver, value)
+			if err != nil {
+				return nil, err
+			}
+			paramMap[key] = resolved
 		}
-		return paramMap
+		return paramMap, nil
 	case []any:
 		paramList := make([]any, 0, len(v))
 		for _, value := range v {
-			paramList = append(paramList, CreateValueExpression(expressionResolver, value))
+			resolved, err := CreateValueExpression(expressionResolver, value)
+			if err != nil {
+				return nil, err
+			}
+			paramList = append(paramList, resolved)
 		}
-		return paramList
+		return paramList, nil
 	case string:
 		if !strings.HasPrefix(v, "$") {
-			return v
+			return v, nil
 		}
-		return expressionResolver.Expression(v)
+		if resolver, ok := expressionResolver.(interface {
+			ExpressionWithError(string) (expr.Expression, error)
+		}); ok {
+			return resolver.ExpressionWithError(v)
+		}
+		expression := expressionResolver.Expression(v)
+		if expression == nil {
+			return nil, fmt.Errorf("could not create expression %q", v)
+		}
+		return expression, nil
 	default:
-		return paramAssignment
+		return paramAssignment, nil
 	}
 }
 
-func GetValue(valueExpression any, variablesFrom any, stateInstance statelang.StateInstance) any {
+func GetValue(valueExpression any, variablesFrom any, stateInstance statelang.StateInstance) (any, error) {
 	switch v := valueExpression.(type) {
 	case expr.Expression:
 		value := v.Value(variablesFrom)
+		if err, ok := value.(error); ok {
+			return nil, err
+		}
 		if _, ok := v.(expr.SequenceExpression); value != nil && stateInstance != nil && stateInstance.BusinessKey() == "" && ok {
 			stateInstance.SetBusinessKey(fmt.Sprintf("%v", value))
 		}
-		return value
+		return value, nil
 	case map[string]any:
 		mapValue := make(map[string]any, len(v))
 		for key, value := range v {
-			resolved := GetValue(value, variablesFrom, stateInstance)
+			resolved, err := GetValue(value, variablesFrom, stateInstance)
+			if err != nil {
+				return nil, err
+			}
 			if resolved != nil {
 				mapValue[key] = resolved
 			}
 		}
-		return mapValue
+		return mapValue, nil
 	case []any:
 		listValue := make([]any, 0, len(v))
 		for i := range v {
-			listValue = append(listValue, GetValue(v[i], variablesFrom, stateInstance))
+			resolved, err := GetValue(v[i], variablesFrom, stateInstance)
+			if err != nil {
+				return nil, err
+			}
+			listValue = append(listValue, resolved)
 		}
-		return listValue
+		return listValue, nil
 	default:
-		return valueExpression
+		return valueExpression, nil
 	}
 }

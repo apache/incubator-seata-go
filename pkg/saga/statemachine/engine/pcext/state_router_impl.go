@@ -215,7 +215,11 @@ func (t TaskStateRouter) Route(ctx context.Context, processContext process_ctrl.
 
 	stateInstruction.SetStateName(next)
 
-	if nil != GetLoopConfig(ctx, processContext, nextState) {
+	loop, err := GetLoopConfig(ctx, processContext, nextState)
+	if err != nil {
+		return nil, err
+	}
+	if loop != nil {
 		stateInstruction.SetTemporaryState(sagaState.NewLoopStartStateImpl())
 	}
 

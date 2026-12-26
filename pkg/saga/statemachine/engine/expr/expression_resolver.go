@@ -36,16 +36,28 @@ type DefaultExpressionResolver struct {
 }
 
 func (resolver *DefaultExpressionResolver) Expression(expressionStr string) Expression {
-	expressionStruct, err := parseExpressionStruct(expressionStr)
+	expression, err := resolver.ExpressionWithError(expressionStr)
 	if err != nil {
 		log.Errorf("parse expression failed: %v", err)
-		return nil
+	}
+	return expression
+}
+
+// ExpressionWithError reports construction failures to engine callers.
+func (resolver *DefaultExpressionResolver) ExpressionWithError(expressionStr string) (Expression, error) {
+	expressionStruct, err := parseExpressionStruct(expressionStr)
+	if err != nil {
+		return nil, err
 	}
 	expressionFactory := resolver.expressionFactoryManager.GetExpressionFactory(expressionStruct.typ)
 	if expressionFactory == nil {
-		return nil
+		return nil, fmt.Errorf("no expression factory for type %q", expressionStruct.typ)
 	}
-	return expressionFactory.CreateExpression(expressionStruct.content)
+	expression := expressionFactory.CreateExpression(expressionStruct.content)
+	if expression == nil {
+		return nil, fmt.Errorf("could not create expression %q", expressionStr)
+	}
+	return expression, nil
 }
 
 func (resolver *DefaultExpressionResolver) ExpressionFactoryManager() ExpressionFactoryManager {

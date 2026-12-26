@@ -99,6 +99,9 @@ func (s *StateMachineProcessRouter) Route(ctx context.Context, processContext pr
 				return nil, err
 			}
 		}
+		if exception != nil {
+			return nil, exception
+		}
 
 		// if 'Succeed' or 'Fail' State did not configured, we must end the state machine
 		if instruction == nil && !stateInstruction.End() {
@@ -109,7 +112,7 @@ func (s *StateMachineProcessRouter) Route(ctx context.Context, processContext pr
 		}
 	}
 
-	return instruction, nil
+	return instruction, exception
 }
 
 func (s *StateMachineProcessRouter) InitDefaultStateRouters() {
