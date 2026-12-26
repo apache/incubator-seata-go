@@ -513,6 +513,98 @@ func TestXAConn_BeginTx_CleansHeldConnectionOnXAStartFailure(t *testing.T) {
 	assert.Nil(t, conn.tx)
 }
 
+func TestXAConn_BeginTx_OracleRejectsOversizedXIDBeforeBranchRegister(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Times(0)
+	registerResourceManagerForTest(t, mockMgr)
+
+	targetTx := &countingDriverTx{}
+	resource, err := newResource(
+		withDBType(types.DBTypeOracle),
+		withResourceID("oracle-resource"),
+	)
+	require.NoError(t, err)
+
+	previousTxCtx := types.NewTxCtx()
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: &beginOnlyConn{tx: targetTx},
+			res:        resource,
+			txCtx:      previousTxCtx,
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	oversizedXID := strings.Repeat("x", xa.OracleXAMaxGlobalXIDLen+1)
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, oversizedXID)
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.Error(t, err)
+	require.Nil(t, tx)
+	assert.Contains(t, err.Error(), "exceeds 118 bytes")
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	assert.True(t, conn.GetAutoCommit())
+	assert.Same(t, previousTxCtx, conn.txCtx)
+	assert.Nil(t, conn.tx)
+}
+
+func TestXAConn_BeginTx_OracleAcceptsFullFormIPv6XID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const branchID = int64(8179390445094002690)
+	mockMgr := mock.NewMockDataSourceManager(ctrl)
+	mockMgr.SetBranchType(branch.BranchTypeXA)
+	mockMgr.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).Return(branchID, nil).Times(1)
+	registerResourceManagerForTest(t, mockMgr)
+
+	var execQueries []string
+	mockTarget := mock.NewMockTestDriverConn(ctrl)
+	mockTarget.EXPECT().BeginTx(gomock.Any(), gomock.Any()).Return(&countingDriverTx{}, nil).Times(1)
+	mockTarget.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+			execQueries = append(execQueries, query)
+			return driver.ResultNoRows, nil
+		},
+	).Times(1)
+
+	resource, err := newResource(
+		withDBType(types.DBTypeOracle),
+		withResourceID("oracle-ipv6-resource"),
+	)
+	require.NoError(t, err)
+
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: mockTarget,
+			res:        resource,
+			txCtx:      types.NewTxCtx(),
+			autoCommit: true,
+			dbType:     types.DBTypeOracle,
+		},
+	}
+
+	ipv6XID := "2001:0db8:0:0:0:0:0:1:8000:8179390445094002689"
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, ipv6XID)
+
+	tx, err := conn.BeginTx(ctx, driver.TxOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.Len(t, execQueries, 1)
+
+	wantOracleXID, err := xa.EncodeOracleXID(XaIdBuild(ipv6XID, uint64(branchID)).String())
+	require.NoError(t, err)
+	assert.Contains(t, execQueries[0], "HEXTORAW('"+wantOracleXID.GtridHex()+"')")
+	assert.Contains(t, execQueries[0], "HEXTORAW('"+wantOracleXID.BqualHex()+"')")
+}
+
 func TestXAConn_ResetSession_MovesHeldConnectionOutOfPool(t *testing.T) {
 	xaID := XaIdBuild("prepared-held-xid", 88)
 	replacementConn := &resetCloseTrackingConn{}
@@ -647,6 +739,12 @@ func TestXAConn_ShouldBeHeld(t *testing.T) {
 		{
 			name:         "known database supports detached phase two",
 			dbType:       types.DBTypePostgreSQL,
+			resourceHold: false,
+			want:         false,
+		},
+		{
+			name:         "oracle supports detached phase two without holding session",
+			dbType:       types.DBTypeOracle,
 			resourceHold: false,
 			want:         false,
 		},
@@ -1791,6 +1889,130 @@ func TestXAConn_Commit_SetsPrepareTime(t *testing.T) {
 	assert.False(t, conn.prepareTime.IsZero())
 	assert.False(t, conn.prepareTime.Before(beforeCommit))
 	assert.WithinDuration(t, time.Now(), conn.prepareTime, time.Second)
+}
+
+func TestXAConn_Commit_OracleDetachesTargetTxForPooledReuse(t *testing.T) {
+	withBranchStatusCache(t)
+	prevTimeout := xaConnTimeout
+	xaConnTimeout = time.Hour
+	defer func() { xaConnTimeout = prevTimeout }()
+
+	xaID := XaIdBuild("oracle-detached-prepare-xid", 11)
+	targetConn := &resetCloseTrackingConn{}
+	targetTx := &countingDriverTx{}
+	dbResource, err := newResource(withDBType(types.DBTypeOracle))
+	require.NoError(t, err)
+	require.False(t, dbResource.IsShouldBeHeld())
+
+	fakeResource := &fakeXAResource{}
+	conn := &XAConn{
+		Conn: &Conn{
+			targetConn: targetConn,
+			res:        dbResource,
+			dbType:     types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+		},
+		tx:                 &Tx{target: targetTx},
+		xaResource:         fakeResource,
+		xaBranchXid:        xaID,
+		xaActive:           true,
+		branchRegisterTime: time.Now(),
+	}
+
+	require.NoError(t, conn.Commit(context.Background()))
+
+	assert.Equal(t, []int{xa.TMSuccess}, fakeResource.endFlags)
+	assert.Equal(t, 0, targetTx.commitCalls)
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	assert.Nil(t, conn.tx)
+	assert.True(t, conn.autoCommit)
+	assert.False(t, conn.xaActive)
+	assert.Nil(t, conn.xaBranchXid)
+	assert.False(t, conn.prepareTime.IsZero())
+	assert.True(t, conn.IsValid())
+	_, held := dbResource.Lookup(xaID.String())
+	assert.False(t, held)
+
+	require.NoError(t, conn.ResetSession(context.Background()))
+	assert.Same(t, targetConn, conn.Conn.targetConn)
+	assert.Equal(t, 1, targetConn.resetCalls)
+}
+
+func TestXAConn_Commit_OracleInvalidatesConnWhenTargetCleanupFails(t *testing.T) {
+	withBranchStatusCache(t)
+	prevTimeout := xaConnTimeout
+	xaConnTimeout = time.Hour
+	defer func() { xaConnTimeout = prevTimeout }()
+
+	xaID := XaIdBuild("oracle-cleanup-fail-xid", 12)
+	targetTx := &countingDriverTx{rollbackErr: errors.New("connection reset")}
+	dbResource, err := newResource(withDBType(types.DBTypeOracle))
+	require.NoError(t, err)
+
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    dbResource,
+			dbType: types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+		},
+		tx:                 &Tx{target: targetTx},
+		xaResource:         &fakeXAResource{},
+		xaBranchXid:        xaID,
+		xaActive:           true,
+		branchRegisterTime: time.Now(),
+	}
+
+	// Phase-1 XA_PREPARE succeeded, so Commit returns nil while marking the
+	// underlying connection invalid so database/sql discards it instead of
+	// reusing a session with unknown go-ora autoCommit state.
+	require.NoError(t, conn.Commit(context.Background()))
+	assert.Equal(t, 1, targetTx.rollbackCalls)
+	assert.False(t, conn.IsValid())
+}
+
+func TestXAConn_Commit_InvalidatesConnWhenPrepareAndRollbackBothFail(t *testing.T) {
+	withBranchStatusCache(t)
+	prevTimeout := xaConnTimeout
+	xaConnTimeout = time.Hour
+	defer func() { xaConnTimeout = prevTimeout }()
+
+	xaID := XaIdBuild("oracle-prepare-and-rb-fail-xid", 13)
+	prepareErr := errors.New("prepare failed")
+	rollbackErr := errors.New("rollback failed")
+	dbResource, err := newResource(withDBType(types.DBTypeOracle))
+	require.NoError(t, err)
+
+	conn := &XAConn{
+		Conn: &Conn{
+			res:    dbResource,
+			dbType: types.DBTypeOracle,
+			txCtx: &types.TransactionContext{
+				XID:             xaID.GetGlobalXid(),
+				BranchID:        xaID.GetBranchId(),
+				TransactionMode: types.XAMode,
+			},
+		},
+		xaResource: &fakeXAResource{
+			prepareErr:  prepareErr,
+			rollbackErr: rollbackErr,
+		},
+		xaBranchXid:        xaID,
+		xaActive:           true,
+		branchRegisterTime: time.Now(),
+	}
+
+	err = conn.Commit(context.Background())
+	require.ErrorIs(t, err, prepareErr)
+	require.ErrorIs(t, err, rollbackErr)
+	assert.False(t, conn.IsValid())
 }
 
 func TestXAConn_Commit_ReadOnlyMarksBranchCommitted(t *testing.T) {

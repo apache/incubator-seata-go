@@ -316,7 +316,7 @@ func Test_seataXAOracleDriver_OpenConnector(t *testing.T) {
 	t.Cleanup(func() { _ = res.db.Close() })
 	require.Equal(t, "FREEPDB1", res.dbName)
 	require.Nil(t, res.metaCache)
-	require.True(t, res.shouldBeHeld)
+	require.False(t, res.shouldBeHeld)
 }
 
 func TestDriverDescriptorTableMetaCache(t *testing.T) {

@@ -20,7 +20,6 @@ package xa
 import (
 	"context"
 	"database/sql/driver"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -29,12 +28,11 @@ import (
 	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
 const (
-	oracleXAMaxXIDPartSize = 64
-	oracleXAFormatID       = 0x53474F
-	oracleXAOK             = 0
+	oracleXAOK = 0
 )
 
 var _ XAResource = (*OracleXAConn)(nil)
@@ -82,18 +80,12 @@ type OracleXAConn struct {
 	driver.Conn
 }
 
-type oracleXID struct {
-	formatID            int
-	globalTransactionID []byte
-	branchQualifier     []byte
-}
-
 func NewOracleXaConn(conn driver.Conn) *OracleXAConn {
 	return &OracleXAConn{Conn: conn}
 }
 
 func (c *OracleXAConn) Start(ctx context.Context, xid string, flags int) error {
-	xaXID, err := oracleXABranchXid(xid)
+	xaXID, err := EncodeOracleXID(xid)
 	if err != nil {
 		return err
 	}
@@ -103,15 +95,20 @@ func (c *OracleXAConn) Start(ctx context.Context, xid string, flags int) error {
 		return err
 	}
 
-	return c.exec(ctx, oracleXAWithXidBlock(
+	log.Infof("oracle xa branch start, %s, flag=%s", xaXID.String(), flagExpr)
+	err = c.exec(ctx, oracleXAWithXidBlock(
 		"XA_START",
 		xaXID,
 		fmt.Sprintf("DBMS_XA.XA_START(l_xid, %s)", flagExpr),
 	))
+	if err != nil {
+		log.Errorf("oracle xa branch start failed, %s, flag=%s, err=%v", xaXID.String(), flagExpr, err)
+	}
+	return err
 }
 
 func (c *OracleXAConn) End(ctx context.Context, xid string, flags int) error {
-	xaXID, err := oracleXABranchXid(xid)
+	xaXID, err := EncodeOracleXID(xid)
 	if err != nil {
 		return err
 	}
@@ -121,53 +118,73 @@ func (c *OracleXAConn) End(ctx context.Context, xid string, flags int) error {
 		return err
 	}
 
-	return c.exec(ctx, oracleXAWithXidBlock(
+	log.Infof("oracle xa branch end, %s, flag=%s", xaXID.String(), flagExpr)
+	err = c.exec(ctx, oracleXAWithXidBlock(
 		"XA_END",
 		xaXID,
 		fmt.Sprintf("DBMS_XA.XA_END(l_xid, %s)", flagExpr),
 	))
+	if err != nil {
+		log.Errorf("oracle xa branch end failed, %s, flag=%s, err=%v", xaXID.String(), flagExpr, err)
+	}
+	return err
 }
 
 func (c *OracleXAConn) XAPrepare(ctx context.Context, xid string) error {
-	xaXID, err := oracleXABranchXid(xid)
+	xaXID, err := EncodeOracleXID(xid)
 	if err != nil {
 		return err
 	}
 
+	log.Infof("oracle xa branch prepare, %s", xaXID.String())
 	ret, err := c.queryInt(ctx, oracleXASelectXidStatement(xaXID, "DBMS_XA.XA_PREPARE"))
 	if err != nil {
+		log.Errorf("oracle xa branch prepare failed, %s, err=%v", xaXID.String(), err)
 		return err
 	}
 	switch ret {
 	case oracleXAOK:
 		return nil
 	case XAReadOnly:
+		log.Infof("oracle xa branch prepare read-only, %s", xaXID.String())
 		return ErrXAReadOnly
 	default:
-		return c.xaError(ctx, "XA_PREPARE", ret)
+		xaErr := c.xaError(ctx, "XA_PREPARE", ret)
+		log.Errorf("oracle xa branch prepare failed, %s, err=%v", xaXID.String(), xaErr)
+		return xaErr
 	}
 }
 
 func (c *OracleXAConn) Commit(ctx context.Context, xid string, onePhase bool) error {
-	xaXID, err := oracleXABranchXid(xid)
+	xaXID, err := EncodeOracleXID(xid)
 	if err != nil {
 		return err
 	}
 
-	return c.exec(ctx, oracleXAWithXidBlock(
+	log.Infof("oracle xa branch commit, %s, onePhase=%t", xaXID.String(), onePhase)
+	err = c.exec(ctx, oracleXAWithXidBlock(
 		"XA_COMMIT",
 		xaXID,
 		fmt.Sprintf("DBMS_XA.XA_COMMIT(l_xid, %s)", oracleBooleanLiteral(onePhase)),
 	))
+	if err != nil {
+		log.Errorf("oracle xa branch commit failed, %s, onePhase=%t, err=%v", xaXID.String(), onePhase, err)
+	}
+	return err
 }
 
 func (c *OracleXAConn) Rollback(ctx context.Context, xid string) error {
-	xaXID, err := oracleXABranchXid(xid)
+	xaXID, err := EncodeOracleXID(xid)
 	if err != nil {
 		return err
 	}
 
-	return c.exec(ctx, oracleXAWithXidBlock("XA_ROLLBACK", xaXID, "DBMS_XA.XA_ROLLBACK(l_xid)"))
+	log.Infof("oracle xa branch rollback, %s", xaXID.String())
+	err = c.exec(ctx, oracleXAWithXidBlock("XA_ROLLBACK", xaXID, "DBMS_XA.XA_ROLLBACK(l_xid)"))
+	if err != nil {
+		log.Errorf("oracle xa branch rollback failed, %s, err=%v", xaXID.String(), err)
+	}
+	return err
 }
 
 // Not supported in this stage: in-doubt branches must be resolved manually via
@@ -239,31 +256,6 @@ func (c *OracleXAConn) xaError(ctx context.Context, operation string, ret int) e
 	return fmt.Errorf("DBMS_XA.%s:ret=%d,oer=%d", operation, ret, oer)
 }
 
-func oracleXABranchXid(xid string) (*oracleXID, error) {
-	branchSplitIdx := strings.LastIndex(xid, "-")
-	if branchSplitIdx <= 0 || branchSplitIdx == len(xid)-1 {
-		return nil, fmt.Errorf("invalid xa branch xid: %s", xid)
-	}
-	if _, err := strconv.ParseUint(xid[branchSplitIdx+1:], 10, 64); err != nil {
-		return nil, fmt.Errorf("invalid xa branch xid: %s", xid)
-	}
-
-	// bqual keeps the leading '-' to match the framework-wide XABranchXid
-	// encoding (branchIdPrefix + branchId).
-	xaXID := &oracleXID{
-		formatID:            oracleXAFormatID,
-		globalTransactionID: []byte(xid[:branchSplitIdx]),
-		branchQualifier:     []byte(xid[branchSplitIdx:]),
-	}
-	if len(xaXID.globalTransactionID) > oracleXAMaxXIDPartSize {
-		return nil, fmt.Errorf("oracle xa gtrid exceeds %d bytes", oracleXAMaxXIDPartSize)
-	}
-	if len(xaXID.branchQualifier) > oracleXAMaxXIDPartSize {
-		return nil, fmt.Errorf("oracle xa bqual exceeds %d bytes", oracleXAMaxXIDPartSize)
-	}
-	return xaXID, nil
-}
-
 func oracleXAStartFlag(flags int) (string, error) {
 	switch flags {
 	case TMNoFlags:
@@ -290,12 +282,12 @@ func oracleXAEndFlag(flags int) (string, error) {
 	}
 }
 
-func oracleXASelectXidStatement(xid *oracleXID, function string) string {
+func oracleXASelectXidStatement(xid *OracleXID, function string) string {
 	return fmt.Sprintf("SELECT %s(DBMS_XA_XID(%d, HEXTORAW('%s'), HEXTORAW('%s'))) FROM DUAL",
 		function,
-		xid.formatID,
-		hex.EncodeToString(xid.globalTransactionID),
-		hex.EncodeToString(xid.branchQualifier),
+		xid.FormatID,
+		xid.GtridHex(),
+		xid.BqualHex(),
 	)
 }
 
@@ -318,7 +310,7 @@ func oracleXAInt(value driver.Value) (int, error) {
 	}
 }
 
-func oracleXAWithXidBlock(operation string, xid *oracleXID, statement string, allowedReturns ...string) string {
+func oracleXAWithXidBlock(operation string, xid *OracleXID, statement string, allowedReturns ...string) string {
 	if len(allowedReturns) == 0 {
 		allowedReturns = []string{strconv.Itoa(oracleXAOK)}
 	}
@@ -331,9 +323,9 @@ BEGIN
 		RAISE_APPLICATION_ERROR(-20000, 'DBMS_XA.%s:ret=' || TO_CHAR(l_ret) || ',oer=' || TO_CHAR(DBMS_XA.XA_GETLASTOER()));
 	END IF;
 END;`,
-		xid.formatID,
-		hex.EncodeToString(xid.globalTransactionID),
-		hex.EncodeToString(xid.branchQualifier),
+		xid.FormatID,
+		xid.GtridHex(),
+		xid.BqualHex(),
 		statement,
 		strings.Join(allowedReturns, ", "),
 		operation,
