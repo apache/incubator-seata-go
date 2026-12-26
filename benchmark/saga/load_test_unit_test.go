@@ -135,8 +135,8 @@ func TestValidateSuccessfulPhase(t *testing.T) {
 		{"missing success latency", func(r *phaseResult) { r.SuccessLatency.Count-- }},
 		{"missing step", func(r *phaseResult) { r.StepCallbacks-- }},
 		{"missing rejection", func(r *phaseResult) { r.RejectCallbacks-- }},
-		{"missing compensation", func(r *phaseResult) { r.ReleaseCallbacks-- }},
-		{"duplicate compensation", func(r *phaseResult) { r.ReleaseCallbacks++ }},
+		{"missing release", func(r *phaseResult) { r.ReleaseCallbacks-- }},
+		{"duplicate release", func(r *phaseResult) { r.ReleaseCallbacks++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := valid
@@ -150,7 +150,7 @@ func TestValidateSuccessfulPhase(t *testing.T) {
 
 func TestConcurrentSaga(t *testing.T) {
 	t.Setenv("SEATA_STATE_MACHINE_RESOURCES", "[invalid-glob")
-	for _, scenario := range []string{"linear", "compensation"} {
+	for _, scenario := range []string{"linear", rejectionScenario} {
 		t.Run(scenario, func(t *testing.T) {
 			workers := prepare(t, scenario, 5, 4)
 			// Close the launch window only after every worker has entered
@@ -203,7 +203,8 @@ func TestValidateLoadFlags(t *testing.T) {
 		want string
 	}{
 		{"valid limits", func() { *concurrencyFlag, *stepsFlag = 256, 100 }, ""},
-		{"compensation", func() { *scenarioFlag = "compensation" }, ""},
+		{"rejection with release", func() { *scenarioFlag = rejectionScenario }, ""},
+		{"compensation alias", func() { *scenarioFlag = "compensation" }, ""},
 		{"zero workers", func() { *concurrencyFlag = 0 }, "saga.concurrency"},
 		{"too many workers", func() { *concurrencyFlag = 257 }, "saga.concurrency"},
 		{"invalid GOMAXPROCS", func() { *gomaxprocsFlag = 0 }, "saga.gomaxprocs"},

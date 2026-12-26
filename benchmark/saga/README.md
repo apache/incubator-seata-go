@@ -19,7 +19,7 @@
 
 Measure synchronous Saga state machine execution using in-process Go services
 and the default no-op stores. One operation includes `Start`, instance creation,
-routing, service invocation, and checks of the final state and callback counts.
+routing, service invocation, and checks of the executed path and callback counts.
 
 ## Setup
 
@@ -58,9 +58,10 @@ go test -run '^$' '-bench=.' -benchmem '-cpu=1,2,4,8' -count=3 ./benchmark/saga
   ServiceTasks and checks that the machine reaches `Done` with status `SU`.
 - `BenchmarkSagaParallel/Linear/5` runs the same five tasks with
   `b.RunParallel` and one worker per GOMAXPROCS.
-- `BenchmarkSaga/Compensation` reserves once, rejects once with a known error,
-  and routes through `Catch` and `CompensationTrigger`. Each execution must call
-  `Release` exactly once. See the status interpretation below.
+- `BenchmarkSaga/RejectionWithReleaseCallback` reserves once and verifies the
+  expected error on `Reject`. The machine must enter `CompensationTrigger` via
+  `Catch`, call `Release` exactly once and finish. The engine can clear the
+  handled error before returning.
 
 ### Timed load
 
@@ -69,14 +70,14 @@ These examples use four workers, a 500 ms warm-up and a two-second measurement.
 
 ```bash
 go test -run '^TestSagaLoad$' -v -count=1 -timeout=1m ./benchmark/saga -args '-saga.load' '-saga.concurrency=4' '-saga.gomaxprocs=4' '-saga.scenario=linear' '-saga.warmup=500ms' '-saga.duration=2s'
-go test -run '^TestSagaLoad$' -v -count=1 -timeout=1m ./benchmark/saga -args '-saga.load' '-saga.concurrency=4' '-saga.gomaxprocs=4' '-saga.scenario=compensation' '-saga.warmup=500ms' '-saga.duration=2s'
+go test -run '^TestSagaLoad$' -v -count=1 -timeout=1m ./benchmark/saga -args '-saga.load' '-saga.concurrency=4' '-saga.gomaxprocs=4' '-saga.scenario=rejection-with-release-callback' '-saga.warmup=500ms' '-saga.duration=2s'
 ```
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-saga.load` | false | Enable timed load |
-| `-saga.scenario` | linear | `linear` or `compensation` |
-| `-saga.steps` | 5 | Linear chain length, 1–100. Compensation has a fixed path. |
+| `-saga.scenario` | linear | `linear` or `rejection-with-release-callback` (also accepts `compensation` as an alias) |
+| `-saga.steps` | 5 | Linear chain length, 1–100. The rejection path is fixed. |
 | `-saga.concurrency` | 1 | Number of closed-loop workers, 1–256 |
 | `-saga.gomaxprocs` | runtime default | Positive scheduler parallelism, independent of worker count |
 | `-saga.warmup` | 10s | Warm-up launch window, 0 to disable |
@@ -92,9 +93,10 @@ all attempts and successful executions. Failed phases are preserved.
 
 ## Result interpretation
 
-- A success means the execution matched the selected scenario. The compensation
-  scenario expects a business rejection. Missing or duplicate callbacks,
-  unexpected exceptions, unfinished machines, or unexpected statuses fail the run.
+- A success means the execution matched the selected scenario. For the rejection
+  path, TPS counts completed executions with the expected release callback.
+  Missing or duplicate callbacks, unexpected errors and unfinished machines fail
+  the run. The linear path also requires a successful terminal state.
 - Timed workers stop launching at the deadline and drain in-flight calls.
   `successful_tps` divides successful executions by elapsed seconds including
   drain time. Warm-up samples are excluded from the measurement.
@@ -111,12 +113,17 @@ all attempts and successful executions. Failed phases are preserved.
   handler. The router reads the selected choice from the process context and
   the default execution path lacks a handler to evaluate and set it. A Choice
   can therefore end early. This suite defers Choice measurements.
-- On this engine revision the no-op store leaves state IDs empty, and the
-  original error remains in the process context during compensation. The
-  benchmark verifies that error, the trigger, the actual release callback,
-  machine status `UN` and compensation status `FA`. Throughput here measures
-  execution of the failure and callback path. Durable rollback and TC
-  coordination require separate integration benchmarks.
+- A single release callback cannot establish business state recovery or the
+  order of multiple compensations. The current no-op store leaves state IDs
+  empty, and the original error remains in the process context during release.
+  The engine reports machine status `UN` and compensation status `FA`. Only the
+  following opt-in test checks those exact values, so changes in error handling
+  can be assessed independently of the benchmarks and smoke tests.
+
+  ```bash
+  go test -run '^TestNoopStoreRejectionStatus$' -count=1 ./benchmark/saga -args '-saga.check-noop-status'
+  ```
+
 - On systems with coarse clock resolution, multiple calls can finish within
   one clock tick. Zero percentiles reflect that resolution. Use aggregate
   throughput and allocation metrics on these systems.

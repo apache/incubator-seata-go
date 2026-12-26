@@ -40,7 +40,7 @@ var (
 	warmupFlag      = flag.Duration("saga.warmup", 10*time.Second, "Warm-up launch window")
 	durationFlag    = flag.Duration("saga.duration", 30*time.Second, "Measured launch window")
 	outputFlag      = flag.String("saga.output", "", "JSON result path")
-	scenarioFlag    = flag.String("saga.scenario", "linear", "Workload: linear or compensation")
+	scenarioFlag    = flag.String("saga.scenario", "linear", "Workload: linear or "+rejectionScenario)
 	stepsFlag       = flag.Int("saga.steps", 5, "ServiceTask count for linear workloads")
 )
 
@@ -51,8 +51,8 @@ func validateLoadFlags() error {
 	if *gomaxprocsFlag < 1 {
 		return fmt.Errorf("saga.gomaxprocs must be positive")
 	}
-	if *scenarioFlag != "linear" && *scenarioFlag != "compensation" {
-		return fmt.Errorf("saga.scenario must be linear or compensation")
+	if *scenarioFlag != "linear" && *scenarioFlag != rejectionScenario && *scenarioFlag != "compensation" {
+		return fmt.Errorf("saga.scenario must be linear or %s", rejectionScenario)
 	}
 	if *stepsFlag < 1 || *stepsFlag > 100 {
 		return fmt.Errorf("saga.steps must be between 1 and 100")
@@ -366,14 +366,18 @@ func TestSagaLoad(t *testing.T) {
 	}
 	previous := runtime.GOMAXPROCS(*gomaxprocsFlag)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	workers := prepare(t, *scenarioFlag, *stepsFlag, *concurrencyFlag)
+	scenario := *scenarioFlag
+	if scenario == "compensation" {
+		scenario = rejectionScenario
+	}
+	workers := prepare(t, scenario, *stepsFlag, *concurrencyFlag)
 	operation := func(index int) (calls, error) {
 		w := workers[index]
 		err := w.run()
 		return w.got, err
 	}
 	result := loadReport{
-		SchemaVersion: 1, Scenario: *scenarioFlag, Concurrency: *concurrencyFlag,
+		SchemaVersion: 1, Scenario: scenario, Concurrency: *concurrencyFlag,
 		WorkerCount: len(workers), GOMAXPROCS: runtime.GOMAXPROCS(0),
 		PercentileMethod: "histogram upper bound; <=1.5625% relative bucket width; exact below 64ns",
 		Metadata:         collectMetadata(), Status: "failed",

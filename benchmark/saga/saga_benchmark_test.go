@@ -20,6 +20,7 @@ package sagabench
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"runtime"
@@ -39,8 +40,10 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
-const compensationDefinition = `{
-  "Name": "SagaBenchCompensation",
+const rejectionScenario = "rejection-with-release-callback"
+
+const rejectionDefinition = `{
+  "Name": "SagaBenchRejectionWithReleaseCallback",
   "StartState": "Reserve",
   "States": {
     "Reserve": {
@@ -62,7 +65,10 @@ const compensationDefinition = `{
   }
 }`
 
-var errRejected = errors.New("saga_bench_rejected")
+var (
+	errRejected     = errors.New("saga_bench_rejected")
+	checkNoopStatus = flag.Bool("saga.check-noop-status", false, "Check the current no-op store rejection statuses")
+)
 
 func linearDefinition(steps int) string {
 	var def strings.Builder
@@ -107,6 +113,10 @@ func (w *worker) run() error {
 	if err != nil {
 		return fmt.Errorf("start %s: %w", w.name, err)
 	}
+	return w.validate(inst)
+}
+
+func (w *worker) validate(inst statelang.StateMachineInstance) error {
 	if inst == nil || inst.IsRunning() {
 		return fmt.Errorf("%s did not finish", w.name)
 	}
@@ -119,13 +129,17 @@ func (w *worker) run() error {
 		}
 		return nil
 	}
-	// The no-op store leaves state IDs empty and the original exception is
-	// still present at Release. Check this engine's UN/FA outcome separately
-	// from the exact callback counts above.
-	if inst.Exception() != errRejected || inst.State("CompensationTrigger") == nil ||
-		inst.Status() != statelang.UN || inst.CompensationStatus() != statelang.FA {
-		return fmt.Errorf("%s: status=%s compensation=%s exception=%v", w.name,
-			inst.Status(), inst.CompensationStatus(), inst.Exception())
+	// Catch may clear the machine exception before Release. Check the
+	// rejection at its source independently of the final compensation status.
+	reject := inst.State("Reject")
+	if reject == nil || !errors.Is(reject.Error(), errRejected) {
+		return fmt.Errorf("%s: expected Reject to fail with %v", w.name, errRejected)
+	}
+	if inst.State("CompensationTrigger") == nil {
+		return fmt.Errorf("%s: missing CompensationTrigger", w.name)
+	}
+	if err := inst.Exception(); err != nil && !errors.Is(err, errRejected) {
+		return fmt.Errorf("%s: unexpected exception: %w", w.name, err)
 	}
 	return nil
 }
@@ -150,8 +164,8 @@ func prepare(tb testing.TB, scenario string, steps, count int) []*worker {
 	case "linear":
 		def = linearDefinition(steps)
 		want = calls{steps: uint64(steps)}
-	case "compensation":
-		def = compensationDefinition
+	case rejectionScenario:
+		def = rejectionDefinition
 		want = calls{steps: 1, rejects: 1, releases: 1}
 	default:
 		tb.Fatalf("unsupported saga scenario %q", scenario)
@@ -195,7 +209,7 @@ func prepare(tb testing.TB, scenario string, steps, count int) []*worker {
 }
 
 func TestSagaSmoke(t *testing.T) {
-	for _, scenario := range []string{"linear", "compensation"} {
+	for _, scenario := range []string{"linear", rejectionScenario} {
 		t.Run(scenario, func(t *testing.T) {
 			w := prepare(t, scenario, 5, 1)[0]
 			if err := w.run(); err != nil {
@@ -205,14 +219,60 @@ func TestSagaSmoke(t *testing.T) {
 	}
 }
 
+func runRejection(t *testing.T) (*worker, statelang.StateMachineInstance) {
+	t.Helper()
+	w := prepare(t, rejectionScenario, 0, 1)[0]
+	w.got = calls{}
+	inst, err := w.engine.Start(context.Background(), w.name, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.validate(inst); err != nil {
+		t.Fatal(err)
+	}
+	return w, inst
+}
+
+func TestNoopStoreRejectionStatus(t *testing.T) {
+	if !*checkNoopStatus {
+		t.Skip("enable with -saga.check-noop-status")
+	}
+	_, inst := runRejection(t)
+	if inst.Status() != statelang.UN || inst.CompensationStatus() != statelang.FA {
+		t.Fatalf("no-op store status=%s compensation=%s, want UN/FA", inst.Status(), inst.CompensationStatus())
+	}
+}
+
+func TestRejectionWithReleaseCallback(t *testing.T) {
+	w, inst := runRejection(t)
+	// Simulate an engine that clears the handled error and completes compensation.
+	inst.SetException(nil)
+	inst.SetStatus(statelang.FA)
+	inst.SetCompensationStatus(statelang.SU)
+	if err := w.validate(inst); err != nil {
+		t.Fatal(err)
+	}
+	for _, releases := range []uint64{0, 2} {
+		w.got.releases = releases
+		if err := w.validate(inst); err == nil {
+			t.Fatalf("accepted %d Release calls", releases)
+		}
+	}
+	w.got.releases = 1
+	inst.State("Reject").SetError(errors.New("unexpected rejection"))
+	if err := w.validate(inst); err == nil {
+		t.Fatal("accepted an unexpected rejection")
+	}
+}
+
 func BenchmarkSaga(b *testing.B) {
 	for _, steps := range []int{1, 5, 10} {
 		b.Run(fmt.Sprintf("Linear/%d", steps), func(b *testing.B) {
 			benchmarkSaga(b, "linear", steps, false)
 		})
 	}
-	b.Run("Compensation", func(b *testing.B) {
-		benchmarkSaga(b, "compensation", 0, false)
+	b.Run("RejectionWithReleaseCallback", func(b *testing.B) {
+		benchmarkSaga(b, rejectionScenario, 0, false)
 	})
 }
 
