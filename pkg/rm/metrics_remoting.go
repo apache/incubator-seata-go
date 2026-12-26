@@ -18,7 +18,6 @@
 package rm
 
 import (
-	"strings"
 	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/internal/txmetrics"
@@ -91,22 +90,10 @@ func recordBranch(meters *txmetrics.Cache, kind branch.BranchType, resource, ope
 	})
 }
 
-// SQL resource IDs may contain a full DSN. Keep only a logical database name
-// to avoid exposing credentials or connection options in labels.
+// AT and XA resource IDs can be truncated inside a password. Neither
+// registration nor phase two supplies an independent logical database name.
 func resourceName(kind branch.BranchType, resource string) string {
-	if kind != branch.BranchTypeAT && kind != branch.BranchTypeXA {
-		return resource
-	}
-	resource, _, _ = strings.Cut(resource, "?")
-	// A keyword DSN can contain slashes in passwords, even in its last field.
-	if strings.ContainsAny(resource, "=; \t\n\r#") {
-		return ""
-	}
-	if at := strings.LastIndexByte(resource, '@'); at >= 0 {
-		resource = resource[at+1:]
-	}
-	resource = resource[strings.LastIndexByte(resource, '/')+1:]
-	if strings.ContainsAny(resource, ":()") {
+	if kind == branch.BranchTypeAT || kind == branch.BranchTypeXA {
 		return ""
 	}
 	return resource

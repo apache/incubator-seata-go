@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,6 +34,8 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
+	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/util/reflectx"
@@ -46,6 +49,32 @@ func initMockResourceManager(branchType branch.BranchType, ctrl *gomock.Controll
 	mockResourceMgr.EXPECT().RegisterResource(gomock.Any()).AnyTimes().Return(nil)
 
 	return mockResourceMgr
+}
+
+type metricRegistration struct{ rm.RMRemoting }
+
+func (metricRegistration) BranchRegister(rm.BranchRegisterParam) (int64, error) { return 1, nil }
+
+func TestMetricsOmitTruncatedMySQLResourceID(t *testing.T) {
+	const dsn = "user:pass/fragment?more@tcp(localhost:3306)/orders?parseTime=true"
+	cfg, err := mysql.ParseDSN(dsn)
+	require.NoError(t, err)
+	require.Equal(t, "pass/fragment?more", cfg.Passwd)
+	resource := parseResourceID(dsn, types.DBTypeMySQL)
+	for _, kind := range []branch.BranchType{branch.BranchTypeAT, branch.BranchTypeXA} {
+		registry := compact.NewRegistry()
+		remote := rm.NewMetricsRMRemoting(metricRegistration{}, registry)
+		_, err := remote.BranchRegister(rm.BranchRegisterParam{BranchType: kind, ResourceId: resource})
+		require.NoError(t, err)
+		samples := registry.Measure()
+		require.NotEmpty(t, samples)
+		for _, sample := range samples {
+			for _, tag := range sample.Id.Tags {
+				require.NotEqual(t, metrics.TagKeyName, tag.Key)
+				require.NotContains(t, tag.Value, "fragment")
+			}
+		}
+	}
 }
 
 func Test_seataATDriver_Open(t *testing.T) {

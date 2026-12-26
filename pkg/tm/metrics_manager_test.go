@@ -378,7 +378,7 @@ func TestMetricsGlobalTransactionManagerGlobalReport(t *testing.T) {
 		_, err := manager.GlobalReport(ctx, tx)
 		require.Same(t, want, err)
 		require.Equal(t, float64(0), measurementValueForName(t, registry, "sagaFailure", "gauge", "active", ""))
-		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaFailure", "counter", "failed", metrics.OperationValueRollback))
+		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaFailure", "counter", "rollbacked", metrics.OperationValueRollback))
 		require.Equal(t, float64(1), measurementValueForName(t, registry, "sagaFailure", "timer", "failed", metrics.OperationValueRollback, metrics.StatisticValueCount))
 	})
 }
@@ -535,6 +535,31 @@ func TestMetricsGlobalTransactionManagerPanicReleasesActiveGauge(t *testing.T) {
 	})
 	require.Equal(t, float64(0), measurementValueForName(t, registry, "panicCommit", "gauge", "active", ""))
 	require.Equal(t, float64(1), measurementValueForName(t, registry, "panicCommit", "counter", "failed", metrics.OperationValueCommit))
+}
+
+type transientRegistry struct {
+	metrics.Registry
+	attempts int
+}
+
+func (r *transientRegistry) Timer(id metrics.Id) metrics.Timer {
+	r.attempts++
+	if r.attempts == 1 {
+		panic("timer unavailable")
+	}
+	return r.Registry.Timer(id)
+}
+
+func TestMetricsRetriesRegistrationAfterPanic(t *testing.T) {
+	registry := compact.NewRegistry()
+	backend := &transientRegistry{Registry: registry}
+	manager := NewMetricsGlobalTransactionManager(&metricsManagerStub{}, backend)
+	for i := 0; i < 3; i++ {
+		ctx := launcherContext("retry")
+		require.NoError(t, manager.Begin(ctx, time.Second))
+	}
+	require.Equal(t, 2, backend.attempts)
+	require.Equal(t, float64(2), measurementValueForName(t, registry, "retry", "timer", "active", metrics.OperationValueBegin, metrics.StatisticValueCount))
 }
 
 type failingMetricsRegistry struct{ metrics.Registry }

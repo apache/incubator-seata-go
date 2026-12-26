@@ -98,6 +98,15 @@ func TestAsyncWorkerUsesResourceUndoManagerAndRetriesDeletion(t *testing.T) {
 	worker.dealWithGroupedContexts(a.ResourceID, []phaseTwoContext{a})
 	worker.dealWithGroupedContexts(b.ResourceID, []phaseTwoContext{b})
 	require.Len(t, worker.commitQueue, 1)
+	queueLength := func() float64 {
+		for _, m := range registry.Measure() {
+			if m.Id.Name == "async_worker_receive_channel_length" {
+				return m.Value
+			}
+		}
+		return -1
+	}
+	require.Equal(t, float64(1), queueLength())
 	retry := <-worker.commitQueue
 	require.Equal(t, a, retry)
 	worker.dealWithGroupedContexts(retry.ResourceID, []phaseTwoContext{retry})
@@ -117,9 +126,14 @@ func TestAsyncWorkerUsesResourceUndoManagerAndRetriesDeletion(t *testing.T) {
 	require.Equal(t, map[string]float64{
 		"async_worker_branch_commit_total":          2,
 		"async_worker_branch_commit_failure_total":  1,
-		"async_worker_receive_channel_length":       3, // The existing gauge adds successive queue lengths (1 + 2).
+		"async_worker_receive_channel_length":       2,
 		"async_worker_commit_failure_retry_counter": 1,
 	}, values)
+	worker.conf = AsyncWorkerConfig{BufferLimit: 10, BufferCleanInterval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go worker.run(ctx)
+	require.Eventually(t, func() bool { return queueLength() == 0 && len(worker.commitQueue) == 0 }, time.Second, time.Millisecond)
 	require.NoError(t, mockA.ExpectationsWereMet())
 	require.NoError(t, mockB.ExpectationsWereMet())
 }

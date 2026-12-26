@@ -20,6 +20,7 @@ package sql
 import (
 	"context"
 	"flag"
+	"sync"
 	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
@@ -64,6 +65,7 @@ type AsyncWorker struct {
 	branchCommitTotal          metrics.Counter
 	doBranchCommitFailureTotal metrics.Counter
 	receiveChanLength          metrics.Gauge
+	queueGaugeMu               sync.Mutex
 	rePutBackToQueue           metrics.Counter
 }
 
@@ -107,12 +109,25 @@ func (aw *AsyncWorker) BranchCommit(ctx context.Context, req rm.BranchResource) 
 
 	select {
 	case aw.commitQueue <- phaseCtx:
+		aw.updateQueueLength()
 	case <-ctx.Done():
 	}
 
-	txmetrics.Observe(func() { aw.receiveChanLength.Add(float64(len(aw.commitQueue))) })
-
 	return branch.BranchStatusPhasetwoCommitted, nil
+}
+
+func (aw *AsyncWorker) updateQueueLength() {
+	txmetrics.Observe(func() {
+		// Serialize sampling and publication so a stale sample cannot win a race.
+		aw.queueGaugeMu.Lock()
+		defer aw.queueGaugeMu.Unlock()
+		aw.receiveChanLength.Set(float64(len(aw.commitQueue)))
+	})
+}
+
+func (aw *AsyncWorker) requeue(phaseCtx phaseTwoContext) {
+	aw.commitQueue <- phaseCtx
+	aw.updateQueueLength()
 }
 
 func (aw *AsyncWorker) run(ctx context.Context) {
@@ -122,6 +137,7 @@ func (aw *AsyncWorker) run(ctx context.Context) {
 	for {
 		select {
 		case phaseCtx := <-aw.commitQueue:
+			aw.updateQueueLength()
 			phaseCtxs = append(phaseCtxs, phaseCtx)
 			if len(phaseCtxs) >= aw.conf.BufferLimit*2/3 {
 				aw.doBranchCommit(&phaseCtxs)
@@ -177,7 +193,7 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 	if !ok || res == nil || res.undoLogMgr == nil {
 		for i := range phaseCtxs {
 			txmetrics.Observe(func() { aw.rePutBackToQueue.Add(1) })
-			aw.commitQueue <- phaseCtxs[i]
+			aw.requeue(phaseCtxs[i])
 		}
 		return
 	}
@@ -185,7 +201,7 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 	conn, err := res.db.Conn(context.Background())
 	if err != nil {
 		for i := range phaseCtxs {
-			aw.commitQueue <- phaseCtxs[i]
+			aw.requeue(phaseCtxs[i])
 		}
 		return
 	}
@@ -196,7 +212,7 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 		phaseCtx := phaseCtxs[i]
 		if err := res.undoLogMgr.BatchDeleteUndoLog([]string{phaseCtx.Xid}, []int64{phaseCtx.BranchID}, conn); err != nil {
 			txmetrics.Observe(func() { aw.rePutBackToQueue.Add(1) })
-			aw.commitQueue <- phaseCtx
+			aw.requeue(phaseCtx)
 		}
 	}
 }

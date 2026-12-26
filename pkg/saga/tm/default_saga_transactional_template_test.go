@@ -31,6 +31,8 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	coreseata "seata.apache.org/seata-go/v2/pkg/tm"
+	"seata.apache.org/seata-go/v2/pkg/tm/transaction/getty"
+	"seata.apache.org/seata-go/v2/pkg/tm/transaction/grpc"
 )
 
 type sagaMetricsGlobalTransactionManager struct{}
@@ -84,6 +86,34 @@ func TestDefaultSagaTransactionalTemplateMetricsLifecycle(t *testing.T) {
 	require.Equal(t, float64(0), transactionMeasurementValue(t, sagaMetricsTestRegistry, txName, "gauge", "active", ""))
 	require.Equal(t, float64(1), transactionMeasurementValue(t, sagaMetricsTestRegistry, txName, "counter", "committed", metrics.OperationValueCommit))
 	require.Equal(t, float64(1), transactionMeasurementValue(t, sagaMetricsTestRegistry, txName, "timer", "committed", metrics.OperationValueCommit, metrics.StatisticValueCount))
+}
+
+func TestSagaReportErrorPreservesOutcome(t *testing.T) {
+	for transport, delegate := range map[string]coreseata.GlobalTransactionManager{
+		"getty": &getty.GettyGlobalTransactionManager{},
+		"grpc":  &grpc.GrpcGlobalTransactionManager{},
+	} {
+		t.Run(transport, func(t *testing.T) {
+			registry := compact.NewRegistry()
+			manager := coreseata.NewMetricsGlobalTransactionManager(delegate, registry)
+			ctx := coreseata.InitSeataContext(context.Background())
+			tx := coreseata.GetTx(ctx)
+			tx.TxName = "order"
+			for _, tc := range []struct {
+				status             message.GlobalStatus
+				operation, outcome string
+			}{
+				{message.GlobalStatusCommitted, "commit", "committed"},
+				{message.GlobalStatusRollbacked, "rollback", "rollbacked"},
+			} {
+				tx.TxStatus = tc.status
+				_, err := manager.GlobalReport(ctx, tx)
+				require.EqualError(t, err, "GlobalReport not implemented for "+transport)
+				require.Equal(t, 1.0, transactionMeasurementValue(t, registry, tx.TxName, "counter", tc.outcome, tc.operation))
+				require.Equal(t, 1.0, transactionMeasurementValue(t, registry, tx.TxName, "timer", "failed", tc.operation, metrics.StatisticValueCount))
+			}
+		})
+	}
 }
 
 func transactionMeasurementValue(t *testing.T, registry *compact.Registry, name, meter, status, operation string, statistics ...string) float64 {

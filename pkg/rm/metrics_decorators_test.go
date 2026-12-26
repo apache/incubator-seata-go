@@ -151,10 +151,10 @@ func TestMetricsBranchAttempts(t *testing.T) {
 		kind                  branch.BranchType
 		label, resource, name string
 	}{
-		{branch.BranchTypeAT, "AT", "user:password@tcp(localhost:3306)/orders?token=secret", "orders"},
+		{branch.BranchTypeAT, "AT", "user:password@tcp(localhost:3306)/orders?token=secret", ""},
 		{branch.BranchTypeTCC, "TCC", "reserveOrder", "reserveOrder"},
 		{branch.BranchTypeSAGA, "SAGA", "booking", "booking"},
-		{branch.BranchTypeXA, "XA", "oracle://user:password@host/orders", "orders"},
+		{branch.BranchTypeXA, "XA", "oracle://user:password@host/orders", ""},
 	} {
 		t.Run(test.label, func(t *testing.T) {
 			registry := compact.NewRegistry()
@@ -272,8 +272,10 @@ func TestMetricsSQLResourceNames(t *testing.T) {
 	for _, kind := range []branch.BranchType{branch.BranchTypeAT, branch.BranchTypeXA} {
 		require.Empty(t, resourceName(kind, "host=db dbname=orders password=example/suffix"))
 		require.Empty(t, resourceName(kind, "password=example/suffix"))
-		require.Equal(t, "orders", resourceName(kind, "postgres://user:pass@localhost:5432/orders?sslmode=disable"))
-		require.Equal(t, "orders", resourceName(kind, "orders"))
+		require.Empty(t, resourceName(kind, "postgres://user:pass@localhost:5432/orders?sslmode=disable"))
+		require.Empty(t, resourceName(kind, "orders"))
+		require.Empty(t, resourceName(kind, "user:pass/fragment?more@tcp(localhost:3306)/orders"))
+		require.Empty(t, resourceName(kind, "user:pass/fragment"))
 	}
 }
 
@@ -436,7 +438,7 @@ func requireMeasurement(
 			tags[metrics.TagKeyMeter] != meter {
 			continue
 		}
-		if operation == metrics.OperationValueReport {
+		if name == "" {
 			require.NotContains(t, tags, metrics.TagKeyName)
 		}
 		require.Equal(t, "order-service", tags[metrics.TagKeyApplicationID])

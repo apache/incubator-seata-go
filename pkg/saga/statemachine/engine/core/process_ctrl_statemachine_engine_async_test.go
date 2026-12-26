@@ -24,16 +24,125 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 
+	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine/config"
 	engExc "seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine/exception"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine/invoker"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/process_ctrl"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/parser"
+	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/store/db"
+	sagatm "seata.apache.org/seata-go/v2/pkg/saga/tm"
+	"seata.apache.org/seata-go/v2/pkg/tm"
 	"seata.apache.org/seata-go/v2/pkg/util/errors"
 )
+
+type sagaLauncher struct {
+	sagatm.SagaTransactionalTemplate
+	manager tm.GlobalTransactionManager
+}
+
+func (l sagaLauncher) BeginTransaction(ctx context.Context, timeout time.Duration, name string) (*tm.GlobalTransaction, error) {
+	tm.SetTxRole(ctx, tm.Launcher)
+	tm.SetTxName(ctx, name)
+	err := l.manager.Begin(ctx, timeout)
+	return tm.GetTx(ctx), err
+}
+
+type beginOnlyManager struct{ tm.GlobalTransactionManager }
+
+func (beginOnlyManager) Begin(ctx context.Context, _ time.Duration) error {
+	tm.SetXID(ctx, "saga-xid")
+	return nil
+}
+
+type sagaPublisher struct {
+	err     error
+	process process_ctrl.ProcessContext
+}
+
+func (p *sagaPublisher) PushEvent(_ context.Context, event process_ctrl.Event) (bool, error) {
+	p.process = event.(process_ctrl.ProcessContext)
+	return p.err == nil, p.err
+}
+
+func TestSagaActiveGaugeLifecycle(t *testing.T) {
+	failure := stderr.New("start failed")
+	for _, tc := range []struct {
+		name                  string
+		insertErr, publishErr error
+		async                 bool
+	}{
+		{"insert failure", failure, nil, false},
+		{"publish failure", nil, failure, true},
+		{"sync exit without report", nil, nil, false},
+		{"async timeout", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer conn.Close()
+			registry := compact.NewRegistry()
+			store := db.NewStateLogStore(conn, "seata_")
+			store.SetSagaTransactionalTemplate(&sagaLauncher{manager: tm.NewMetricsGlobalTransactionManager(beginOnlyManager{}, registry)})
+			cfg, err := config.NewDefaultStateMachineConfig(config.WithEnableAsync(true), config.WithStateMachineResources(nil))
+			require.NoError(t, err)
+			cfg.SetStateLogStore(store)
+			publisher := &sagaPublisher{err: tc.publishErr}
+			cfg.SetSyncProcessCtrlEventPublisher(publisher)
+			cfg.SetAsyncProcessCtrlEventPublisher(publisher)
+			const definition = `{"Name":"Order","StartState":"Done","States":{"Done":{"Type":"Succeed"}}}`
+			machine, err := parser.NewJSONStateMachineParser().Parse(definition)
+			require.NoError(t, err)
+			machine.SetTenantId(cfg.GetDefaultTenantId())
+			machine.SetContent(definition)
+			machine.SetPersist(true)
+			require.NoError(t, cfg.StateMachineRepository().RegistryStateMachine(machine))
+			insert := mock.ExpectPrepare("INSERT INTO seata_state_machine_inst").ExpectExec()
+			if tc.insertErr != nil {
+				insert.WillReturnError(tc.insertErr)
+			} else {
+				insert.WillReturnResult(sqlmock.NewResult(1, 1))
+			}
+			ctx := tm.InitSeataContext(context.Background())
+			engine := ProcessCtrlStateMachineEngine{StateMachineConfig: cfg}
+			inst, err := engine.startInternal(ctx, "Order", "", "", nil, tc.async, nil)
+			active := func() float64 {
+				for _, m := range registry.Measure() {
+					for _, tag := range m.Id.Tags {
+						if tag.Key == "meter" && tag.Value == "gauge" {
+							return m.Value
+						}
+					}
+				}
+				t.Fatal("missing active gauge")
+				return 0
+			}
+			if tc.insertErr != nil || tc.publishErr != nil {
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.NoError(t, err)
+				if tc.async {
+					require.Equal(t, 1.0, active())
+					// A missed update and empty reload leave the expired timestamp intact.
+					inst.SetUpdatedTime(time.Unix(1, 0))
+					cfg.SetTransOperationTimeout(1)
+					mock.ExpectPrepare("SELECT").ExpectQuery().WillReturnRows(sqlmock.NewRows([]string{"id"}))
+					mock.ExpectPrepare("UPDATE seata_state_machine_inst").ExpectExec().WillReturnResult(sqlmock.NewResult(0, 0))
+					mock.ExpectPrepare("SELECT").ExpectQuery().WillReturnRows(sqlmock.NewRows([]string{"id"}))
+					require.NoError(t, store.RecordStateMachineFinished(ctx, inst, publisher.process))
+				}
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+			require.Equal(t, 0.0, active())
+			tm.ReleaseActiveGauge(ctx, tm.GetTx(ctx))
+			require.Equal(t, 0.0, active())
+		})
+	}
+}
 
 func TestStartAsyncDisabled(t *testing.T) {
 	cfg, err := config.NewDefaultStateMachineConfig(

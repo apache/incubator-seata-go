@@ -126,7 +126,7 @@ func (m *metricsGlobalTransactionManager) GlobalReport(ctx context.Context, tx *
 	started := time.Now()
 	success := false
 	defer func() {
-		m.recordEnd(ctx, tx, reportOperation(tx), time.Since(started), success, false)
+		m.recordEnd(ctx, tx, metrics.OperationValueReport, time.Since(started), success, false)
 	}()
 	value, err := m.GlobalTransactionManager.GlobalReport(ctx, tx)
 	success = err == nil
@@ -143,21 +143,25 @@ func (m *metricsGlobalTransactionManager) recordEnd(ctx context.Context, tx *Glo
 				name = tx.TxName
 			}
 		}
+		ReleaseActiveGauge(ctx, tx)
 		outcome := endOutcome(status)
-		// Commit, Rollback, and GlobalReport own their retries internally. Once
-		// one returns, the local launcher context will not retry it, and Swap
-		// keeps nested or duplicate exits from releasing the gauge twice.
-		if tx != nil && tx == GetTx(ctx) {
-			v := ctx.Value(seataContextVariable).(*ContextVariable)
-			if gauge := v.activeGauge.Swap(nil); gauge != nil {
-				gauge.Sub(1)
-			}
-		}
+		timerStatus := outcome
 		if !success {
-			outcome = metrics.StatusValueFailed
+			timerStatus = metrics.StatusValueFailed
 		}
-		labels := txmetrics.Labels{Name: name, Operation: operation, Status: outcome}
+		if operation == metrics.OperationValueReport {
+			// Saga decides the outcome before contacting the TC. A report
+			// error affects the RPC timer, not an established outcome.
+			operation = reportOperation(tx)
+			if outcome == metrics.StatusValueActive {
+				outcome = timerStatus
+			}
+		} else {
+			outcome = timerStatus
+		}
+		labels := txmetrics.Labels{Name: name, Operation: operation, Status: timerStatus}
 		m.meters.Timer(labels).Record(elapsed)
+		labels.Status = outcome
 		if nestedRollback || outcome == metrics.StatusValueActive {
 			return
 		}
@@ -166,6 +170,18 @@ func (m *metricsGlobalTransactionManager) recordEnd(ctx context.Context, tx *Glo
 		}
 		m.meters.Counter(labels).Add(1)
 	})
+}
+
+// ReleaseActiveGauge ends local tracking even when a launcher exits without
+// reporting to the TC. Nested and repeated exits release the gauge only once.
+func ReleaseActiveGauge(ctx context.Context, tx *GlobalTransaction) {
+	if tx == nil || tx != GetTx(ctx) {
+		return
+	}
+	v := ctx.Value(seataContextVariable).(*ContextVariable)
+	if gauge := v.activeGauge.Swap(nil); gauge != nil {
+		txmetrics.Observe(func() { gauge.Sub(1) })
+	}
 }
 
 func reportOperation(tx *GlobalTransaction) string {

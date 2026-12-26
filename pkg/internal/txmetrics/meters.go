@@ -49,7 +49,7 @@ type key struct {
 }
 
 type entry struct {
-	once  sync.Once
+	mu    sync.Mutex
 	meter any
 }
 
@@ -64,7 +64,10 @@ func (c *Cache) resolve(labels Labels, meter string) any {
 		cached, _ = c.meters.LoadOrStore(k, &entry{})
 	}
 	e := cached.(*entry)
-	e.once.Do(func() {
+	// A registry panic must leave this entry available for another attempt.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.meter == nil {
 		tags := []metrics.Tag{
 			{Key: metrics.TagKeyApplicationID, Value: c.applicationID},
 			{Key: metrics.TagKeyGroup, Value: c.group},
@@ -84,13 +87,15 @@ func (c *Cache) resolve(labels Labels, meter string) any {
 		id := metrics.Id{Name: metrics.MeterNameTransaction, Tags: tags}
 		switch meter {
 		case metrics.MeterValueGauge:
-			e.meter = &ActiveGauge{c.registry.Gauge(id)}
+			if gauge := c.registry.Gauge(id); gauge != nil {
+				e.meter = &ActiveGauge{gauge}
+			}
 		case metrics.MeterValueCounter:
 			e.meter = c.registry.Counter(id)
 		case metrics.MeterValueTimer:
 			e.meter = c.registry.Timer(id)
 		}
-	})
+	}
 	return e.meter
 }
 

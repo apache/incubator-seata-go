@@ -18,7 +18,12 @@
 package process_ctrl
 
 import (
+	"context"
 	"sync"
+
+	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/constant"
+	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
+	"seata.apache.org/seata-go/v2/pkg/tm"
 )
 
 type ProcessContext interface {
@@ -37,6 +42,17 @@ type ProcessContext interface {
 	GetInstruction() Instruction
 
 	SetInstruction(instruction Instruction)
+}
+
+// ReleaseActiveGauge only releases a transaction started by this machine.
+// A submachine can share its parent's transaction and context.
+func ReleaseActiveGauge(ctx context.Context, process ProcessContext) {
+	instance, _ := process.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
+	if instance == nil || instance.ParentID() != "" {
+		return
+	}
+	tx, _ := process.GetVariable(constant.VarNameGlobalTx).(*tm.GlobalTransaction)
+	tm.ReleaseActiveGauge(ctx, tx)
 }
 
 type HierarchicalProcessContext interface {
