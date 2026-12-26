@@ -20,6 +20,7 @@ package at
 import (
 	"context"
 	"database/sql/driver"
+	"io"
 	"strings"
 	"testing"
 
@@ -212,6 +213,81 @@ func TestUpdateExecutorAccumulatesOnlyEffectiveBatchItems(t *testing.T) {
 	assert.EqualValues(t, 120, afterImages[1].Rows[0].GetColumnMap()["balance"].Value)
 	assert.Equal(t, 4, callbacks)
 	assert.Equal(t, map[string]struct{}{"ACCOUNT:1": {}}, txCtx.LockKeys)
+}
+
+// reusedBufferRows returns column values from one buffer that every row
+// overwrites, as the MySQL driver does with its read buffer.
+type reusedBufferRows struct {
+	columns []string
+	values  []string
+	buf     []byte
+	index   int
+}
+
+func (r *reusedBufferRows) Columns() []string { return r.columns }
+func (r *reusedBufferRows) Close() error      { return nil }
+func (r *reusedBufferRows) Next(dest []driver.Value) error {
+	if r.index == len(r.values) {
+		return io.EOF
+	}
+	dest[0] = r.buf[:copy(r.buf, r.values[r.index])]
+	r.index++
+	dest[1] = int64(r.index)
+	return nil
+}
+
+func TestUpdateExecutorImagesDoNotShareDriverBuffer(t *testing.T) {
+	originalUndoConfig := undo.UndoConfig
+	t.Cleanup(func() { undo.UndoConfig = originalUndoConfig })
+	undo.InitUndoConfig(undo.Config{OnlyCareUpdateColumns: true})
+
+	for _, columnType := range []string{"ENUM", "SET", "MEDIUMTEXT", "LONGTEXT", "BLOB"} {
+		t.Run(columnType, func(t *testing.T) {
+			meta := &types.TableMeta{
+				TableName:   "orders",
+				ColumnNames: []string{"id", "status"},
+				Columns: map[string]types.ColumnMeta{
+					"id":     {ColumnName: "id", DatabaseTypeString: "BIGINT"},
+					"status": {ColumnName: "status", DatabaseTypeString: columnType},
+				},
+				Indexs: map[string]types.IndexMeta{"PRIMARY": {
+					IType:   types.IndexTypePrimaryKey,
+					Columns: []types.ColumnMeta{{ColumnName: "id"}},
+				}},
+			}
+			buf := make([]byte, 16)
+			columns := []string{"status", "id"}
+			conn := mock.NewMockTestDriverConn(gomock.NewController(t))
+			gomock.InOrder(
+				conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&reusedBufferRows{columns: columns, values: []string{"new", "paid"}, buf: buf}, nil),
+				conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&reusedBufferRows{columns: columns, values: []string{"sent", "sent"}, buf: buf}, nil),
+			)
+
+			const query = "update orders set status = ? where id <= ?"
+			parserCtx, err := parser.DoParser(query)
+			assert.NoError(t, err)
+			txCtx := types.NewTxCtx()
+			txCtx.TransactionMode = types.ATMode
+			executor := NewUpdateExecutor(parserCtx, &types.ExecContext{
+				TableMetaReader: &tableMetaReaderForTest{key: types.TableMetaKey{DBName: "app", TableName: "orders"}, meta: meta},
+				Query:           query, NamedValues: util.ValueToNamedValue([]driver.Value{"sent", int64(2)}),
+				Conn: conn, TxCtx: txCtx, DBType: types.DBTypeMySQL, DBName: "app",
+			}, nil)
+			_, err = executor.ExecContext(context.Background(), func(context.Context, string, []driver.NamedValue) (types.ExecResult, error) {
+				return types.NewResult(types.WithResult(driver.RowsAffected(2))), nil
+			})
+			assert.NoError(t, err)
+
+			beforeImages := txCtx.RoundImages.BeofreImages()
+			if !assert.Len(t, beforeImages, 1) || !assert.Len(t, beforeImages[0].Rows, 2) {
+				return
+			}
+			assert.EqualValues(t, []byte("new"), beforeImages[0].Rows[0].GetColumnMap()["status"].Value)
+			assert.EqualValues(t, []byte("paid"), beforeImages[0].Rows[1].GetColumnMap()["status"].Value)
+		})
+	}
 }
 
 func TestUpdateExecutorDoesNotAppendArtifactsOnFailure(t *testing.T) {
