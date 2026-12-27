@@ -84,6 +84,9 @@ func (m *mysqlTrigger) LoadAll(ctx context.Context, conn *sql.Conn, keys ...type
 	tableMetas := make(map[types.TableMetaKey]types.TableMeta, len(keys))
 	for _, key := range keys {
 		tableMeta, err := m.LoadOne(ctx, key, conn)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			continue
 		}
@@ -107,7 +110,7 @@ func (m *mysqlTrigger) getColumnMetas(ctx context.Context, dbName string, table 
 	}
 	defer stmt.Close()
 
-	rows, err := stmt.Query(dbName, table)
+	rows, err := stmt.QueryContext(ctx, dbName, table)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +184,7 @@ func (m *mysqlTrigger) getIndexes(ctx context.Context, dbName string, tableName 
 		return nil, err
 	}
 	defer stmt.Close()
-	rows, err := stmt.Query(dbName, tableName)
+	rows, err := stmt.QueryContext(ctx, dbName, tableName)
 	if err != nil {
 		return nil, err
 	}
