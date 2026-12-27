@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/agiledragon/gomonkey/v2"
@@ -811,4 +812,94 @@ func TestParsePkValuesEscapedCompositePK(t *testing.T) {
 	assert.Contains(t, result, "user_id")
 	assert.Equal(t, 100, result["order_id"][0].Value)
 	assert.Equal(t, 1, result["user_id"][0].Value)
+}
+
+// The MySQL driver returns times in the location set by the DSN, while times
+// decoded from the undo log only have the offset. The rollback must not take
+// that for a change made by someone else.
+func TestUndoTimeColumnsInNonUTCLocation(t *testing.T) {
+	dataValidation := undo.UndoConfig.DataValidation
+	undo.UndoConfig.DataValidation = true
+	defer func() { undo.UndoConfig.DataValidation = dataValidation }()
+
+	loc := time.FixedZone("CST", 8*60*60)
+	created := time.Date(2026, 7, 1, 10, 20, 30, 123456000, loc)
+	before := time.Date(2026, 7, 2, 0, 0, 0, 0, loc)
+	after := time.Date(2026, 7, 3, 0, 0, 0, 0, loc)
+
+	tests := []struct {
+		name       string
+		primaryKey []string
+		current    time.Time
+		wantDirty  bool
+	}{
+		{name: "time column", primaryKey: []string{"id"}, current: after},
+		{name: "time column in the primary key", primaryKey: []string{"id", "created_at"}, current: after},
+		{name: "row changed by someone else", primaryKey: []string{"id"}, current: after.Add(time.Second), wantDirty: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			conn, err := db.Conn(context.Background())
+			require.NoError(t, err)
+			defer conn.Close()
+
+			tableMeta := &types.TableMeta{
+				TableName: "t_order",
+				Columns:   map[string]types.ColumnMeta{},
+				Indexs:    map[string]types.IndexMeta{},
+			}
+			pkIndex := types.IndexMeta{IType: types.IndexTypePrimaryKey}
+			keyTypes := map[string]types.IndexType{}
+			for _, name := range []string{"id", "created_at", "updated_at"} {
+				tableMeta.ColumnNames = append(tableMeta.ColumnNames, name)
+				tableMeta.Columns[name] = types.ColumnMeta{ColumnName: name}
+			}
+			for _, name := range tt.primaryKey {
+				keyTypes[name] = types.IndexTypePrimaryKey
+				pkIndex.Columns = append(pkIndex.Columns, types.ColumnMeta{ColumnName: name})
+			}
+			tableMeta.Indexs["PRIMARY"] = pkIndex
+
+			image := func(updated time.Time) *types.RecordImage {
+				return &types.RecordImage{TableName: "t_order", SQLType: types.SQLTypeUpdate, Rows: []types.RowImage{{Columns: []types.ColumnImage{
+					{KeyType: keyTypes["id"], ColumnName: "id", ColumnType: types.JDBCTypeBigInt, Value: int64(1)},
+					{KeyType: keyTypes["created_at"], ColumnName: "created_at", ColumnType: types.JDBCTypeTimestamp, Value: created},
+					{KeyType: keyTypes["updated_at"], ColumnName: "updated_at", ColumnType: types.JDBCTypeTimestamp, Value: updated},
+				}}}}
+			}
+			encoded, err := (&undoparser.JsonParser{}).Encode(&undo.BranchUndoLog{Logs: []undo.SQLUndoLog{{
+				SQLType:     types.SQLTypeUpdate,
+				TableName:   "t_order",
+				BeforeImage: image(before),
+				AfterImage:  image(after),
+			}}})
+			require.NoError(t, err)
+			decoded, err := (&undoparser.JsonParser{}).Decode(encoded)
+			require.NoError(t, err)
+			undoLog := decoded.Logs[0]
+			undoLog.SetTableMeta(tableMeta)
+
+			mock.ExpectQuery("SELECT .* FROM .*t_order.* FOR UPDATE").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+				sqlmock.NewColumn("id").OfType("BIGINT", int64(0)),
+				sqlmock.NewColumn("created_at").OfType("DATETIME", sql.NullTime{}),
+				sqlmock.NewColumn("updated_at").OfType("DATETIME", sql.NullTime{}),
+			).AddRow(int64(1), created, tt.current))
+			if !tt.wantDirty {
+				mock.ExpectPrepare("UPDATE .*t_order.* SET").ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+
+			err = newMySQLUndoUpdateExecutor(undoLog).ExecuteOn(context.Background(), types.DBTypeMySQL, conn)
+			if tt.wantDirty {
+				var seataErr *serr.SeataError
+				require.ErrorAs(t, err, &seataErr)
+				assert.Equal(t, serr.SQLUndoDirtyError, seataErr.Code)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"math/big"
 	"reflect"
+	"time"
 )
 
 type nullTime = sql.NullTime
@@ -119,6 +120,13 @@ func DeepEqual(x, y interface{}) bool {
 	if (typx.Kind() == reflect.Float32 || typx.Kind() == reflect.Float64) &&
 		(typy.Kind() == reflect.Float32 || typy.Kind() == reflect.Float64) {
 		return typx.Float() == typy.Float()
+	}
+
+	if timeX, ok := typx.Interface().(time.Time); ok {
+		if timeY, ok := typy.Interface().(time.Time); ok {
+			// reflect.DeepEqual also compares the location, which an undo log does not keep.
+			return timeX.Equal(timeY)
+		}
 	}
 
 	flx, okx := parseNumberIfOk(typx)
