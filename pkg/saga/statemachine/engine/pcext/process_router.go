@@ -99,8 +99,9 @@ func (s *StateMachineProcessRouter) Route(ctx context.Context, processContext pr
 				return nil, err
 			}
 		}
+		// EndStateMachine reads the error from the context to set the final status
 		if exception != nil {
-			return nil, exception
+			processContext.SetVariable(constant.VarNameCurrentException, exception)
 		}
 
 		// if 'Succeed' or 'Fail' State did not configured, we must end the state machine

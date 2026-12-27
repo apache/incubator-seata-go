@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -57,9 +58,11 @@ func (s *expressionErrorService) Calls() (int, int) {
 	return s.runCalls, s.catchCalls
 }
 
-func newExpressionErrorEngine(t *testing.T, definition string) (*ProcessCtrlStateMachineEngine, *expressionErrorService) {
+func newExpressionErrorEngine(t *testing.T, definition string, opts ...config.Option) (*ProcessCtrlStateMachineEngine, *expressionErrorService) {
 	t.Helper()
-	cfg, err := config.NewDefaultStateMachineConfig(config.WithEnableAsync(false), config.WithStateMachineResources(nil))
+	cfg, err := config.NewDefaultStateMachineConfig(append([]config.Option{
+		config.WithEnableAsync(false), config.WithStateMachineResources(nil),
+	}, opts...)...)
 	require.NoError(t, err)
 	machine, err := parser.NewJSONStateMachineParser().Parse(definition)
 	require.NoError(t, err)
@@ -115,6 +118,34 @@ func TestMalformedLoopStopsBeforeService(t *testing.T) {
 	_, err := engine.Start(context.Background(), "MalformedLoop", "", map[string]any{"items": []any{1}})
 	runCalls, _ := service.Calls()
 	require.ErrorContains(t, err, "missing closing brace")
+	require.Zero(t, runCalls)
+}
+
+func TestRouteErrorEndsStateMachine(t *testing.T) {
+	const definition = `{
+	  "Name":"RouteError", "StartState":"Begin",
+	  "States": {
+	    "Begin":{"Type":"ServiceTask", "ServiceType":"local", "ServiceName":"expressionErrorService",
+	      "ServiceMethod":"Catch", "Next":"Task"},
+	    "Task":{"Type":"ServiceTask", "ServiceType":"local", "ServiceName":"expressionErrorService",
+	      "ServiceMethod":"Run", "Input":[1], "Loop":{"Collection":"$el{elContext.items"}, "Next":"Done"},
+	    "Done":{"Type":"Succeed"}
+	  }
+	}`
+	engine, service := newExpressionErrorEngine(t, definition, config.WithEnableAsync(true))
+	callback := newAsyncTestCallback()
+	_, err := engine.StartAsync(context.Background(), "RouteError", "", nil, callback)
+	require.NoError(t, err)
+
+	select {
+	case <-callback.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the state machine did not end after the route error")
+	}
+	require.ErrorContains(t, callback.Err(), "missing closing brace")
+	require.Equal(t, statelang.FA, callback.Instance().Status())
+	require.False(t, callback.Instance().IsRunning())
+	runCalls, _ := service.Calls()
 	require.Zero(t, runCalls)
 }
 
