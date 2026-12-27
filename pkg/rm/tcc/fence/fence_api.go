@@ -27,10 +27,17 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/tm"
 )
 
-// WithFence Execute the fence database operation first and then call back the business method
+// WithFence Execute the fence database operation first and then call back the business method.
+// The callback is skipped, and nil is returned, when the business method must not run: the branch was
+// already committed or rolled back, or it is rolled back without a prepare. The caller still has to
+// commit tx, because it may hold a new fence record.
 func WithFence(ctx context.Context, tx *sql.Tx, callback func() error) (err error) {
-	if err = DoFence(ctx, tx); err != nil {
+	proceed, err := doFence(ctx, tx)
+	if err != nil {
 		return err
+	}
+	if !proceed {
+		return nil
 	}
 
 	if err := callback(); err != nil {
@@ -48,19 +55,28 @@ func WithFence(ctx context.Context, tx *sql.Tx, callback func() error) (err erro
 // case 4: if fencePhase is FencePhaseRollback, will do rollback fence operation.
 // case 5: if fencePhase not in above case, will return a fence phase illegal error.
 func DoFence(ctx context.Context, tx *sql.Tx) error {
+	_, err := doFence(ctx, tx)
+	return err
+}
+
+// doFence does the fence operation of the current phase and reports whether the business method has to run.
+func doFence(ctx context.Context, tx *sql.Tx) (bool, error) {
 	hd := handler.GetFenceHandler()
 	phase := tm.GetFencePhase(ctx)
 
 	switch phase {
 	case enum.FencePhaseNotExist:
-		return fmt.Errorf("xid %s, tx name %s, fence phase not exist", tm.GetXID(ctx), tm.GetTxName(ctx))
+		return false, fmt.Errorf("xid %s, tx name %s, fence phase not exist", tm.GetXID(ctx), tm.GetTxName(ctx))
 	case enum.FencePhasePrepare:
-		return hd.PrepareFence(ctx, tx)
+		if err := hd.PrepareFence(ctx, tx); err != nil {
+			return false, err
+		}
+		return true, nil
 	case enum.FencePhaseCommit:
-		return hd.CommitFence(ctx, tx)
+		return hd.TryCommitFence(ctx, tx)
 	case enum.FencePhaseRollback:
-		return hd.RollbackFence(ctx, tx)
+		return hd.TryRollbackFence(ctx, tx)
 	}
 
-	return fmt.Errorf("fence phase: %v illegal", phase)
+	return false, fmt.Errorf("fence phase: %v illegal", phase)
 }

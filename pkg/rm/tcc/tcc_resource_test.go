@@ -20,18 +20,23 @@ package tcc
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/agiledragon/gomonkey/v2"
 
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	"seata.apache.org/seata-go/v2/pkg/remoting/getty"
 	"seata.apache.org/seata-go/v2/pkg/rm"
+	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence"
+	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/enum"
 	"seata.apache.org/seata-go/v2/pkg/tm"
 
 	"github.com/stretchr/testify/assert"
@@ -368,4 +373,111 @@ func TestUnregisterResourceReturnsExplicitError(t *testing.T) {
 	err := GetTCCResourceManagerInstance().UnregisterResource(mockTCCManagedResource{})
 
 	assert.EqualError(t, err, "UnregisterResource is not supported for TCCResourceManager")
+}
+
+// fencedService runs its business method through fence.WithFence, as the TCC fence sample does.
+type fencedService struct {
+	db    *sql.DB
+	calls int
+}
+
+func (s *fencedService) run(ctx context.Context) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	if err := fence.WithFence(ctx, tx, func() error {
+		s.calls++
+		return nil
+	}); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *fencedService) Prepare(ctx context.Context, _ interface{}) (bool, error) {
+	return s.run(ctx)
+}
+
+func (s *fencedService) Commit(ctx context.Context, _ *tm.BusinessActionContext) (bool, error) {
+	return s.run(ctx)
+}
+
+func (s *fencedService) Rollback(ctx context.Context, _ *tm.BusinessActionContext) (bool, error) {
+	return s.run(ctx)
+}
+
+func (*fencedService) GetActionName() string {
+	return "fencedService"
+}
+
+func TestTCCResourceManagerFencedPhaseTwo(t *testing.T) {
+	const noRecord = enum.FenceStatus(0)
+	dbErr := errors.New("db error")
+	tests := []struct {
+		name       string
+		rollback   bool
+		recorded   enum.FenceStatus
+		write      string
+		writeErr   error
+		wantCalls  int
+		wantStatus branch.BranchStatus
+	}{
+		{name: "commit", recorded: enum.StatusTried, write: "update", wantCalls: 1, wantStatus: branch.BranchStatusPhasetwoCommitted},
+		{name: "repeated commit", recorded: enum.StatusCommitted, wantStatus: branch.BranchStatusPhasetwoCommitted},
+		{name: "commit fence update fails", recorded: enum.StatusTried, write: "update", writeErr: dbErr, wantStatus: branch.BranchStatusPhasetwoCommitFailedRetryable},
+		{name: "rollback", rollback: true, recorded: enum.StatusTried, write: "update", wantCalls: 1, wantStatus: branch.BranchStatusPhasetwoRollbacked},
+		{name: "repeated rollback", rollback: true, recorded: enum.StatusRollbacked, wantStatus: branch.BranchStatusPhasetwoRollbacked},
+		{name: "rollback without prepare", rollback: true, recorded: noRecord, write: "insert into", wantStatus: branch.BranchStatusPhasetwoRollbacked},
+		{name: "repeated rollback without prepare", rollback: true, recorded: enum.StatusSuspended, wantStatus: branch.BranchStatusPhasetwoRollbacked},
+		{name: "rollback fence update fails", rollback: true, recorded: enum.StatusTried, write: "update", writeErr: dbErr, wantStatus: branch.BranchStatusPhasetwoRollbackFailedRetryable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+
+			rows := sqlmock.NewRows([]string{"xid", "branch_id", "action_name", "status", "gmt_create", "gmt_modified"})
+			if tt.recorded != noRecord {
+				rows.AddRow("xid", int64(1), "fencedService", tt.recorded, time.Now(), time.Now())
+			}
+			mock.ExpectBegin()
+			mock.ExpectPrepare("select .* for update").ExpectQuery().WithArgs("xid", int64(1)).WillReturnRows(rows)
+			if tt.write != "" {
+				exec := mock.ExpectPrepare(tt.write).ExpectExec()
+				if tt.writeErr != nil {
+					exec.WillReturnError(tt.writeErr)
+				} else {
+					exec.WillReturnResult(sqlmock.NewResult(1, 1))
+				}
+			}
+			if tt.writeErr != nil {
+				mock.ExpectRollback()
+			} else {
+				mock.ExpectCommit()
+			}
+
+			service := &fencedService{db: db}
+			resource, err := ParseTCCResource(service)
+			require.NoError(t, err)
+			manager := &TCCResourceManager{}
+			manager.resourceManagerMap.Store(resource.GetResourceId(), resource)
+
+			phaseTwo := manager.BranchCommit
+			if tt.rollback {
+				phaseTwo = manager.BranchRollback
+			}
+			status, err := phaseTwo(context.Background(), rm.BranchResource{Xid: "xid", BranchId: 1, ResourceId: resource.GetResourceId()})
+			if tt.writeErr != nil {
+				assert.ErrorIs(t, err, tt.writeErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantStatus, status)
+			assert.Equal(t, tt.wantCalls, service.calls)
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
