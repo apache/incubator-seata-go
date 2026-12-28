@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/golang/protobuf/ptypes/any"
 	"github.com/golang/protobuf/ptypes/wrappers"
@@ -300,6 +301,17 @@ func convertAnyToColumnValue(anyValue *any.Any, columnType types.JDBCType) (inte
 	}
 
 	switch columnType {
+	case types.JDBCTypeTimestamp, types.JDBCTypeDate, types.JDBCTypeTime:
+		var value time.Time
+		if err := json.Unmarshal(bytesValue.Value, &value); err == nil {
+			return value, nil
+		}
+	case types.JDBCTypeBinary, types.JDBCTypeVarBinary, types.JDBCTypeLongVarBinary, types.JDBCTypeBit:
+		// BIT columns can hold numbers, which are decoded below.
+		var value []byte
+		if err := json.Unmarshal(bytesValue.Value, &value); err == nil {
+			return value, nil
+		}
 	case types.JDBCTypeReal, types.JDBCTypeDouble,
 		types.JDBCTypeTinyInt, types.JDBCTypeSmallInt, types.JDBCTypeInteger, types.JDBCTypeBigInt:
 		decoder := json.NewDecoder(bytes.NewReader(bytesValue.Value))
