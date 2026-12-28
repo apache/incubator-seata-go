@@ -20,6 +20,7 @@ package parser
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,62 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
 )
+
+func TestProtobufUndoPreservesTimeAndBinaryColumns(t *testing.T) {
+	local := time.FixedZone("UTC+8", 8*60*60)
+	wantTime := time.Date(2026, 12, 28, 10, 20, 0, 0, local)
+	wantBytes := []byte{0, 1, 255}
+	log := &undo.BranchUndoLog{Logs: []undo.SQLUndoLog{{
+		SQLType: types.SQLTypeDelete,
+		BeforeImage: &types.RecordImage{Rows: []types.RowImage{{Columns: []types.ColumnImage{
+			{ColumnName: "created_at", ColumnType: types.JDBCTypeTimestamp, Value: wantTime},
+			{ColumnName: "payload", ColumnType: types.JDBCTypeVarBinary, Value: wantBytes},
+		}}}},
+	}}}
+	data, err := (&ProtobufParser{}).Encode(log)
+	require.NoError(t, err)
+	decoded, err := (&ProtobufParser{}).Decode(data)
+	require.NoError(t, err)
+	columns := decoded.Logs[0].BeforeImage.Rows[0].Columns
+	gotTime, ok := columns[0].Value.(time.Time)
+	require.True(t, ok, "timestamp decoded as %T", columns[0].Value)
+	require.True(t, gotTime.Equal(wantTime), "got %v, want %v", gotTime, wantTime)
+	require.Equal(t, wantBytes, columns[1].Value)
+}
+
+func TestProtobufUndoPreservesBinaryColumn(t *testing.T) {
+	want := []byte{0, 1, 255}
+	log := &undo.BranchUndoLog{Logs: []undo.SQLUndoLog{{
+		SQLType: types.SQLTypeDelete,
+		BeforeImage: &types.RecordImage{Rows: []types.RowImage{{Columns: []types.ColumnImage{
+			{ColumnName: "payload", ColumnType: types.JDBCTypeVarBinary, Value: want},
+		}}}},
+	}}}
+	data, err := (&ProtobufParser{}).Encode(log)
+	require.NoError(t, err)
+	decoded, err := (&ProtobufParser{}).Decode(data)
+	require.NoError(t, err)
+	require.Equal(t, want, decoded.Logs[0].BeforeImage.Rows[0].Columns[0].Value)
+}
+
+func TestProtobufUndoKeepsLegacyTextValues(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		columnType types.JDBCType
+		value      string
+	}{
+		{name: "timestamp", columnType: types.JDBCTypeTimestamp, value: "2026-12-28 10:20:00"},
+		{name: "binary", columnType: types.JDBCTypeVarBinary, value: "not-base64"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			encoded, err := convertInterfaceToAny(test.value)
+			require.NoError(t, err)
+			decoded, err := convertAnyToColumnValue(encoded, test.columnType)
+			require.NoError(t, err)
+			require.Equal(t, test.value, decoded)
+		})
+	}
+}
 
 func TestProtobufGetName(t *testing.T) {
 	assert.Equal(t, "protobuf", (&ProtobufParser{}).GetName())
