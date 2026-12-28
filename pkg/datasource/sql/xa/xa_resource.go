@@ -91,6 +91,34 @@ type XAErrorClassifier interface {
 	IsAlreadyEnded(err error) bool
 }
 
+// PhaseTwoOperation identifies the operation that produced a phase-two error.
+// Some database errors, such as MySQL XAER_NOTA, have different semantics for
+// commit and rollback.
+type PhaseTwoOperation uint8
+
+const (
+	PhaseTwoCommit PhaseTwoOperation = iota
+	PhaseTwoRollback
+)
+
+// PhaseTwoErrorClassification describes how the resource manager should handle
+// a database-specific phase-two error.
+type PhaseTwoErrorClassification uint8
+
+const (
+	PhaseTwoRetryable PhaseTwoErrorClassification = iota
+	PhaseTwoAlreadyCommitted
+	PhaseTwoAlreadyRolledBack
+	PhaseTwoUnretryable
+)
+
+// XAPhaseTwoErrorClassifier optionally classifies database-specific phase-two
+// errors in the direction of the requested operation. The zero-value
+// classification is retryable so unknown errors retain the XA branch state.
+type XAPhaseTwoErrorClassifier interface {
+	ClassifyPhaseTwoError(operation PhaseTwoOperation, err error) PhaseTwoErrorClassification
+}
+
 // XACommitErrorClassifier optionally distinguishes idempotent commit success from other terminal outcomes.
 type XACommitErrorClassifier interface {
 	IsAlreadyCommitted(err error) bool

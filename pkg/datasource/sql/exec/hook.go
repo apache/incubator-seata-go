@@ -38,6 +38,18 @@ func CleanCommonHook() {
 	commonHook = make([]SQLHook, 0, 4)
 }
 
+func HasSQLHooks() bool {
+	if len(commonHook) > 0 {
+		return true
+	}
+	for _, hooks := range hookSolts {
+		if len(hooks) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // RegisterHook not goroutine safe
 func RegisterHook(hook SQLHook) {
 	sqlType := hook.Type()

@@ -21,8 +21,15 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
@@ -115,13 +122,17 @@ type DBResource struct {
 	branchType branch.BranchType
 
 	// for xa
-	metaCache    datasource.TableMetaCache
-	shouldBeHeld bool
-	keeper       sync.Map // xaBranchID -> *XAConn
-	// keeperMu serializes keeper reclamation with phase-2 XA operations so a
-	// prepared connection is never force-closed while it is being committed or
-	// rolled back.
-	keeperMu sync.Mutex
+	metaCache              datasource.TableMetaCache
+	keepInKeeper           bool
+	shouldBeHeld           bool
+	probeXADetachOnPrepare bool
+	keeper                 sync.Map // xaBranchID -> *XAConn
+	branchMu               sync.Mutex
+	branches               map[string]*xaBranchState
+	pendingRegistrations   map[string]int
+	recoverySlots          chan struct{}
+	compensationSlots      chan struct{}
+	detachUnsupported      atomic.Bool
 }
 
 func (db *DBResource) GetResourceGroupId() string {
@@ -136,6 +147,9 @@ func (db *DBResource) init() {
 	if db.dbType != types.DBTypeMySQL && db.dbType != types.DBTypeMARIADB {
 		return
 	}
+	if db.branchType == branch.BranchTypeXA {
+		db.shouldBeHeld = true
+	}
 
 	ctx := context.Background()
 	conn, err := db.connector.Connect(ctx)
@@ -149,7 +163,11 @@ func (db *DBResource) init() {
 		log.Errorf("select db version: %v", err)
 	}
 	db.SetDbVersion(version)
-	db.checkDbVersion()
+	if db.branchType == branch.BranchTypeXA {
+		if err := db.checkDbVersion(ctx, conn); err != nil {
+			log.Errorf("check db version and XA capabilities: %v", err)
+		}
+	}
 }
 
 func (db *DBResource) GetResourceId() string {
@@ -212,6 +230,13 @@ func (db *DBResource) GetKeeper() *sync.Map {
 
 func (db *DBResource) ConnectionForXA(ctx context.Context, xaXid XAXid) (*XAConn, error) {
 	xaBranchXid := xaXid.String()
+	db.branchMu.Lock()
+	state := db.branches[xaBranchXid]
+	busy := (state != nil && !state.ready) || (state == nil && db.pendingRegistrations[xaXid.GetGlobalXid()] > 0)
+	db.branchMu.Unlock()
+	if busy {
+		return nil, errXABranchBusy
+	}
 	tmpConn, ok := db.Lookup(xaBranchXid)
 	if ok && tmpConn != nil {
 		connectionProxyXa, isConnectionProxyXa := tmpConn.(*XAConn)
@@ -221,20 +246,29 @@ func (db *DBResource) ConnectionForXA(ctx context.Context, xaXid XAXid) (*XAConn
 		return connectionProxyXa, nil
 	}
 
-	// why here need a new connection?
-	// 1. because there maybe a rm cluster
-	// 2. the first phase select a rm1, and store the connection is the keeper
-	// 3. tc request the second phase. but the rm1 is shutdown, so the tc select another rm (like rm2)
-	// 4. so when the second phase request coming to rm2, rm2 must not store the connection.
-	// 5. the rm2 get the second phase do the two thing.
-	// 	  1. in mysql version >= 8.0.29, mysql support the xa transaction commit by another connection. so just commit
-	//    2. when the version < 8.0.29. so just make the transaction rollback
+	if db.connector == nil {
+		return nil, fmt.Errorf("XA resource %s has no recovery connector", db.resourceID)
+	}
+	db.branchMu.Lock()
+	if db.recoverySlots == nil {
+		db.recoverySlots = make(chan struct{}, 8)
+	}
+	slots := db.recoverySlots
+	db.branchMu.Unlock()
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	newDriverConn, err := db.connector.Connect(ctx)
 	if err != nil {
+		<-slots
 		return nil, fmt.Errorf("get xa new connection failure, xid:%s, err:%v", xaXid.String(), err)
 	}
 	xaResource, err := xa.CreateXAResource(newDriverConn, db.dbType)
 	if err != nil {
+		_ = newDriverConn.Close()
+		<-slots
 		return nil, fmt.Errorf("create xa resoruce err:%w", err)
 	}
 	xaConn := &XAConn{
@@ -242,16 +276,23 @@ func (db *DBResource) ConnectionForXA(ctx context.Context, xaXid XAXid) (*XAConn
 			targetConn: newDriverConn,
 			res:        db,
 		},
-		xaBranchXid:       XaIdBuild(xaXid.GetGlobalXid(), xaXid.GetBranchId()),
-		xaResource:        xaResource,
-		xaErrorClassifier: xa.CreateErrorClassifier(db.dbType),
+		xaBranchXid:         XaIdBuild(xaXid.GetGlobalXid(), xaXid.GetBranchId()),
+		xaResource:          xaResource,
+		xaErrorClassifier:   xa.CreateErrorClassifier(db.dbType),
+		phaseTwoOnly:        true,
+		releaseRecoverySlot: func() { <-slots },
 	}
 	return xaConn, nil
 }
 
-func (db *DBResource) checkDbVersion() error {
+func (db *DBResource) checkDbVersion(ctx context.Context, conn driver.Conn) error {
 	switch db.dbType {
 	case types.DBTypeMySQL:
+		db.keepInKeeper = true
+		// Conservatively keep the owner unless both the version and the effective
+		// session variable prove that cross-connection phase two is supported.
+		db.shouldBeHeld = true
+
 		currentVersion, err := util.ConvertDbVersion(db.dbVersion)
 		if err != nil {
 			return fmt.Errorf("new connection xa proxy convert db version:%s err:%v", db.GetDbVersion(), err)
@@ -262,11 +303,274 @@ func (db *DBResource) checkDbVersion() error {
 			return fmt.Errorf("new connection xa proxy convert db version 8.0.29 err:%v", err)
 		}
 
-		if currentVersion < shouldKeptVersion {
-			db.shouldBeHeld = true
+		if currentVersion >= shouldKeptVersion {
+			db.probeXADetachOnPrepare = true
+			detachOnPrepare, err := selectMySQLXADetachOnPrepare(ctx, conn)
+			if err != nil {
+				db.cacheUnsupportedDetach(err)
+				return err
+			}
+			db.shouldBeHeld = !detachOnPrepare
 		}
 	case types.DBTypeMARIADB:
+		db.detachUnsupported.Store(true)
+		db.keepInKeeper = true
 		db.shouldBeHeld = true
 	}
 	return nil
+}
+
+func (db *DBResource) cacheUnsupportedDetach(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1193 {
+		db.detachUnsupported.Store(true)
+		return true
+	}
+	return false
+}
+
+func selectMySQLXADetachOnPrepare(ctx context.Context, conn driver.Conn) (bool, error) {
+	var (
+		rows driver.Rows
+		err  error
+	)
+
+	queryerCtx, ok := conn.(driver.QueryerContext)
+	var queryer driver.Queryer
+	if !ok {
+		queryer, ok = conn.(driver.Queryer)
+	}
+	if !ok {
+		return false, fmt.Errorf("target conn should implement driver.QueryerContext or driver.Queryer")
+	}
+
+	rows, err = util.CtxDriverQuery(ctx, queryerCtx, queryer, "SELECT @@session.xa_detach_on_prepare", nil)
+	if err != nil {
+		return false, fmt.Errorf("query xa_detach_on_prepare: %w", err)
+	}
+	defer rows.Close()
+
+	dest := make([]driver.Value, 1)
+	if err = rows.Next(dest); err != nil {
+		if err == io.EOF {
+			return false, fmt.Errorf("query xa_detach_on_prepare returned no rows")
+		}
+		return false, fmt.Errorf("read xa_detach_on_prepare: %w", err)
+	}
+
+	var value string
+	switch typed := dest[0].(type) {
+	case int64:
+		if typed == 0 {
+			return false, nil
+		}
+		if typed == 1 {
+			return true, nil
+		}
+		return false, fmt.Errorf("unexpected xa_detach_on_prepare value: %d", typed)
+	case []byte:
+		value = string(typed)
+	case string:
+		value = typed
+	default:
+		return false, fmt.Errorf("unexpected xa_detach_on_prepare type: %T", dest[0])
+	}
+
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "on", "true":
+		return true, nil
+	case "0", "off", "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected xa_detach_on_prepare value: %q", value)
+	}
+}
+
+var errXABranchBusy = errors.New("XA branch is still owned by phase one or awaiting phase two")
+
+type xaBranchState struct {
+	xid              XAXid
+	ready            bool
+	rollbackRequired bool
+	compensating     bool
+	terminal         branch.BranchStatus
+	done             chan struct{}
+	refs             int
+}
+
+func (db *DBResource) beginRegistration(globalXID string) {
+	db.branchMu.Lock()
+	defer db.branchMu.Unlock()
+	if db.pendingRegistrations == nil {
+		db.pendingRegistrations = make(map[string]int)
+	}
+	db.pendingRegistrations[globalXID]++
+}
+
+func (db *DBResource) finishRegistration(globalXID string, xid XAXid) {
+	db.branchMu.Lock()
+	defer db.branchMu.Unlock()
+	db.pendingRegistrations[globalXID]--
+	if db.pendingRegistrations[globalXID] <= 0 {
+		delete(db.pendingRegistrations, globalXID)
+	}
+	if xid != nil {
+		if db.branches == nil {
+			db.branches = make(map[string]*xaBranchState)
+		}
+		db.branches[xid.String()] = &xaBranchState{xid: xid}
+	}
+}
+
+func (db *DBResource) publishBranch(xid XAXid, rollback bool, terminal branch.BranchStatus) {
+	if xid == nil {
+		return
+	}
+	db.branchMu.Lock()
+	defer db.branchMu.Unlock()
+	if s := db.branches[xid.String()]; s != nil {
+		s.ready = true
+		s.rollbackRequired = rollback
+		s.terminal = terminal
+		if isXATerminal(terminal) && s.refs == 0 {
+			delete(db.branches, xid.String())
+		}
+	}
+	if isXATerminal(terminal) {
+		setBranchStatus(xid.String(), terminal)
+	}
+}
+
+func isXATerminal(status branch.BranchStatus) bool {
+	return status == branch.BranchStatusPhasetwoCommitted || status == branch.BranchStatusPhasetwoRollbacked
+}
+
+func (db *DBResource) acquireBranch(ctx context.Context, xid XAXid) (*xaBranchState, func(), error) {
+	db.branchMu.Lock()
+	s := db.branches[xid.String()]
+	if s == nil {
+		if db.pendingRegistrations[xid.GetGlobalXid()] > 0 {
+			db.branchMu.Unlock()
+			return nil, nil, errXABranchBusy
+		}
+		if db.branches == nil {
+			db.branches = make(map[string]*xaBranchState)
+		}
+		s = &xaBranchState{xid: xid, ready: true}
+		db.branches[xid.String()] = s
+	}
+	if !s.ready {
+		db.branchMu.Unlock()
+		return nil, nil, errXABranchBusy
+	}
+	s.refs++
+	for s.done != nil {
+		done := s.done
+		db.branchMu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			db.branchMu.Lock()
+			s.refs--
+			if s.refs == 0 && isXATerminal(s.terminal) {
+				delete(db.branches, xid.String())
+			}
+			db.branchMu.Unlock()
+			return nil, nil, ctx.Err()
+		}
+		db.branchMu.Lock()
+	}
+	s.done = make(chan struct{})
+	db.branchMu.Unlock()
+	var once sync.Once
+	return s, func() {
+		once.Do(func() {
+			db.branchMu.Lock()
+			defer db.branchMu.Unlock()
+			close(s.done)
+			s.done = nil
+			s.refs--
+			if s.refs == 0 && isXATerminal(s.terminal) {
+				delete(db.branches, xid.String())
+			}
+		})
+	}, nil
+}
+
+func (db *DBResource) executePhaseTwo(ctx context.Context, xid XAXid, operation xa.PhaseTwoOperation) (branch.BranchStatus, error) {
+	s, release, err := db.acquireBranch(ctx, xid)
+	if err != nil {
+		return branch.BranchStatusUnknown, err
+	}
+	defer release()
+	db.branchMu.Lock()
+	status, rollbackRequired := s.terminal, s.rollbackRequired
+	db.branchMu.Unlock()
+	if !isXATerminal(status) {
+		status, _ = branchStatus(xid.String())
+	}
+	if isXATerminal(status) {
+		db.publishBranch(xid, false, status)
+		return status, nil
+	}
+	if rollbackRequired && operation == xa.PhaseTwoCommit {
+		return branch.BranchStatusUnknown, fmt.Errorf("XA branch %s requires rollback after phase-one failure", xid.String())
+	}
+	conn, err := db.ConnectionForXA(ctx, xid)
+	if err != nil {
+		return branch.BranchStatusUnknown, err
+	}
+	if conn.phaseTwoOnly {
+		defer conn.Close()
+	}
+	terminal := branch.BranchStatus(branch.BranchStatusPhasetwoCommitted)
+	if operation == xa.PhaseTwoRollback {
+		terminal = branch.BranchStatusPhasetwoRollbacked
+	}
+	status, err = conn.runPhaseTwo(ctx, xid, true, operation, func() {
+		setBranchStatus(xid.String(), terminal)
+	})
+	if err == nil && !isXATerminal(status) {
+		status = terminal
+	}
+	if isXATerminal(status) {
+		db.publishBranch(xid, false, status)
+	}
+	return status, err
+}
+
+func (db *DBResource) scheduleCompensations() {
+	db.branchMu.Lock()
+	if db.compensationSlots == nil {
+		db.compensationSlots = make(chan struct{}, 2)
+	}
+	for _, s := range db.branches {
+		if !s.ready || !s.rollbackRequired || s.compensating || s.done != nil {
+			continue
+		}
+		select {
+		case db.compensationSlots <- struct{}{}:
+			s.compensating = true
+			go db.compensateBranch(s)
+		default:
+			db.branchMu.Unlock()
+			return
+		}
+	}
+	db.branchMu.Unlock()
+}
+
+func (db *DBResource) compensateBranch(s *xaBranchState) {
+	defer func() {
+		db.branchMu.Lock()
+		s.compensating = false
+		db.branchMu.Unlock()
+		<-db.compensationSlots
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	status, err := db.executePhaseTwo(ctx, s.xid, xa.PhaseTwoRollback)
+	if err != nil && !isXATerminal(status) {
+		log.Errorf("XA compensation remains pending for %s: %v", s.xid.String(), err)
+	}
 }

@@ -61,9 +61,11 @@ func (c *seataXAConnector) Connect(ctx context.Context) (driver.Conn, error) {
 
 	_conn, _ := conn.(*Conn)
 
-	return &XAConn{
+	xaConn := &XAConn{
 		Conn: _conn,
-	}, nil
+	}
+	_conn.xaConn = xaConn
+	return xaConn, nil
 }
 
 func (c *seataXAConnector) Driver() driver.Driver {

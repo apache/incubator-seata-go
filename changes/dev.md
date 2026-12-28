@@ -34,12 +34,14 @@
 
 ### bugfix：
 
+  - [[#1147](https://github.com/apache/incubator-seata-go/issues/1147)] fix XA failure-path status, retry, idempotency, and held-connection ownership
   - honor `BackoffRate` in Saga retry definitions while accepting the legacy `BackoffInterval` field
   - prevent a panic when a Saga local service receives a null integer argument
   - upgrade pgx, gRPC, protobuf, WebSocket, logrus, and x/crypto dependencies to address security advisories while preserving Go 1.20 support
   - [[#1198](https://github.com/apache/incubator-seata-go/issues/1198)] isolate each registry service client lifetime; separately retain the public GetInstance singleton and recreate it after Close for direct callers
   - route transactions to their IPv6 coordinator when the transaction ID and connection use different IPv6 address formats
   - [[#1197](https://github.com/apache/incubator-seata-go/pull/1197)] prevent XA rollback errors from panicking after branch cleanup, discard connections after failed rollback, and reset rollback state when a pooled connection starts a new branch
+
   - [[#128](https://github.com/apache/incubator-seata-go/issues/128)] re-register cached RM resources after remoting sessions reconnect
   - [[#1203](https://github.com/apache/incubator-seata-go/issues/1203)] send TM and RM registration through the reconnected Getty session or gRPC channel in multi-TC clusters
   - [[#1156](https://github.com/apache/incubator-seata-go/issues/1156)] send RM branch failure responses to TC and align their message encoding with the Java wire format
@@ -92,4 +94,4 @@ Thanks to these contributors for their code commits. Please report an unintended
 
 - [slievrly](https://github.com/slievrly)
 
-Also, we receive many valuable issues, questions and advices from our community. Thanks for you all.	
+Also, we receive many valuable issues, questions and advices from our community. Thanks for you all.
