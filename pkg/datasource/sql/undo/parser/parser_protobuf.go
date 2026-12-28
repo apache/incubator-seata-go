@@ -302,25 +302,16 @@ func convertAnyToColumnValue(anyValue *any.Any, columnType types.JDBCType) (inte
 
 	switch columnType {
 	case types.JDBCTypeTimestamp, types.JDBCTypeDate, types.JDBCTypeTime:
-		var value string
-		if err := json.Unmarshal(bytesValue.Value, &value); err != nil {
-			return nil, err
-		}
-		parsed, err := time.Parse(time.RFC3339Nano, value)
-		if err != nil {
+		var value time.Time
+		if err := json.Unmarshal(bytesValue.Value, &value); err == nil {
 			return value, nil
 		}
-		return parsed, nil
 	case types.JDBCTypeBinary, types.JDBCTypeVarBinary, types.JDBCTypeLongVarBinary, types.JDBCTypeBit:
+		// BIT columns can hold numbers, which are decoded below.
 		var value []byte
-		if err := json.Unmarshal(bytesValue.Value, &value); err != nil {
-			var text string
-			if textErr := json.Unmarshal(bytesValue.Value, &text); textErr != nil {
-				return nil, textErr
-			}
-			return text, nil
+		if err := json.Unmarshal(bytesValue.Value, &value); err == nil {
+			return value, nil
 		}
-		return value, nil
 	case types.JDBCTypeReal, types.JDBCTypeDouble,
 		types.JDBCTypeTinyInt, types.JDBCTypeSmallInt, types.JDBCTypeInteger, types.JDBCTypeBigInt:
 		decoder := json.NewDecoder(bytes.NewReader(bytesValue.Value))

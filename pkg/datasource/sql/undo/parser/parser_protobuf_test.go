@@ -85,6 +85,14 @@ func TestProtobufUndoKeepsLegacyTextValues(t *testing.T) {
 	}
 }
 
+func TestProtobufUndoKeepsNumericBitColumn(t *testing.T) {
+	encoded, err := convertInterfaceToAny(int64(1))
+	require.NoError(t, err)
+	decoded, err := convertAnyToColumnValue(encoded, types.JDBCTypeBit)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, decoded)
+}
+
 func TestProtobufGetName(t *testing.T) {
 	assert.Equal(t, "protobuf", (&ProtobufParser{}).GetName())
 }
