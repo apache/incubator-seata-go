@@ -19,7 +19,9 @@
 
 ## Prerequisites
 
-- Go >= 1.20
+- Go >= 1.26.0 (use Go >= 1.26.12 on the 1.26 line or Go >= 1.27.5 on the 1.27 line for standard-library security fixes).
+
+  **Breaking change:** The minimum Go version is raised from 1.20 to 1.26.0. Rebuild and redeploy applications with a patched toolchain.
 - Java >= 8
 - MySQL >= 8.0
 

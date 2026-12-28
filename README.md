@@ -97,7 +97,7 @@ For more details about principle and design, please go to [Seata wiki page](http
 
 ## How to run？
 
-Seata-go v2 requires Go 1.20 or later.
+Seata-go v2 requires Go 1.26.0 or later. For standard-library security fixes, build with Go 1.26.12 or later on the 1.26 line, or Go 1.27.5 or later on the 1.27 line.
 
 ```go
 go get seata.apache.org/seata-go/v2@latest

@@ -46,13 +46,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Other packages still use runtime method patches. Keep the full-suite race
-  # gate on the declared minimum toolchain while exercising both migrated
-  # transaction packages on current Go below.
+  # Run the full-suite race gate across both supported Go release lines and
+  # exercise the migrated transaction packages repeatedly below.
   unit-test:
     name: "unit test"
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        golang: ["1.26.x", "1.27.x"]
     services:
       mysql:
         image: mysql:8.0
@@ -71,7 +74,7 @@ jobs:
       - name: "set up go"
         uses: actions/setup-go@v7
         with:
-          go-version: "1.20.x"
+          go-version: ${{ matrix.golang }}
           cache: true
           cache-dependency-path: go.sum
 
@@ -96,7 +99,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: unit-test-diagnostics
+          name: unit-test-diagnostics-go-${{ matrix.golang }}
           path: |
             coverage.out
             test-output.log
@@ -111,7 +114,6 @@ jobs:
       fail-fast: false
       matrix:
         golang:
-          - "1.20.x"
           - oldstable
           - stable
 
