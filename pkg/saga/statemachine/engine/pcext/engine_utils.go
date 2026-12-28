@@ -36,6 +36,7 @@ import (
 )
 
 func EndStateMachine(ctx context.Context, processContext process_ctrl.ProcessContext) error {
+	defer process_ctrl.ReleaseActiveGauge(ctx, processContext)
 	if processContext.HasVariable(constant.VarNameIsLoopState) {
 		if processContext.HasVariable(constant.LoopSemaphore) {
 			weighted, ok := processContext.GetVariable(constant.LoopSemaphore).(*semaphore.Weighted)

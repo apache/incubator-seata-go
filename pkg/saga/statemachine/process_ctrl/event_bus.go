@@ -132,6 +132,7 @@ func (a AsyncEventBus) Offer(ctx context.Context, event Event) (bool, error) {
 		go func() {
 			err := consumer.Process(ctx, processContext)
 			if err != nil {
+				ReleaseActiveGauge(ctx, processContext)
 				log.Errorf("process event %T error: %s", event, err.Error())
 			}
 		}()

@@ -19,8 +19,10 @@ package tm
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
+	"seata.apache.org/seata-go/v2/pkg/internal/txmetrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/enum"
 )
@@ -59,6 +61,8 @@ type ContextVariable struct {
 	GlobalTransaction
 	// use to calculate the timeout
 	timeInfo TimeInfo
+	// Keep gauge ownership local to this launcher, even if the TC never returns a terminal status.
+	activeGauge atomic.Pointer[txmetrics.ActiveGauge]
 }
 
 type TimeInfo struct {

@@ -28,9 +28,9 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 
+	"seata.apache.org/seata-go/v2/pkg/internal/txmetrics"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/store/db/dao"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/store/db/model"
 
@@ -59,6 +59,8 @@ type tccFenceWrapperHandler struct {
 	logTaskWg         sync.WaitGroup
 	cleanerWg         sync.WaitGroup
 	drainWg           sync.WaitGroup
+
+	fenceCleanRetryExhaustedTotal metrics.Counter
 }
 
 const (
@@ -80,11 +82,6 @@ var (
 	fenceHandler       *tccFenceWrapperHandler
 	fenceOnce          sync.Once
 	cleanIntervalNanos atomic.Int64
-
-	fenceLogCleanRetryExhaustedTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "tcc_fence_log_clean_retry_exhausted_total",
-		Help: "Number of TCC fence log identities removed from the in-memory retry cache after cleanup retries were exhausted; database rows remain eligible for a later scan.",
-	})
 )
 
 func init() {
@@ -96,14 +93,23 @@ func currentCleanInterval() time.Duration {
 }
 
 func GetFenceHandler() *tccFenceWrapperHandler {
-	if fenceHandler == nil {
-		fenceOnce.Do(func() {
-			fenceHandler = &tccFenceWrapperHandler{
-				tccFenceDao: dao.GetTccFenceStoreDatabaseMapper(),
-			}
-		})
-	}
+	fenceOnce.Do(func() {
+		fenceHandler = &tccFenceWrapperHandler{tccFenceDao: dao.GetTccFenceStoreDatabaseMapper()}
+		fenceHandler.ConfigureMetrics(metrics.NoopRegistry)
+	})
 	return fenceHandler
+}
+
+// ConfigureMetrics sets the counter used by the fence cleaner.
+func (handler *tccFenceWrapperHandler) ConfigureMetrics(registry metrics.Registry) {
+	if registry == nil {
+		registry = metrics.NoopRegistry
+	}
+	var counter metrics.Counter
+	txmetrics.Observe(func() { counter = registry.Counter(metrics.Id{Name: "tcc_fence_log_clean_retry_exhausted_total"}) })
+	handler.cacheMutex.Lock()
+	handler.fenceCleanRetryExhaustedTotal = counter
+	handler.cacheMutex.Unlock()
 }
 
 func (handler *tccFenceWrapperHandler) InitCleanPeriod(d time.Duration) {
@@ -510,10 +516,12 @@ func (handler *tccFenceWrapperHandler) drainCacheOnce() {
 
 	if err := handler.deleteBatchInTransaction(db, batch); err != nil {
 		log.Errorf("event=tcc_fence_log_clean_retry_failed batch_size=%d error=%v", len(batch), err)
+		var exhausted float64
 		handler.cacheMutex.Lock()
+		counter := handler.fenceCleanRetryExhaustedTotal
 		for _, item := range drained {
 			if item.retryCount >= maxFenceLogCacheRetries {
-				fenceLogCleanRetryExhaustedTotal.Inc()
+				exhausted++
 				log.Errorf("event=tcc_fence_log_clean_retry_exhausted xid=%s branch_id=%d retry_count=%d",
 					item.identity.Xid, item.identity.BranchId, item.retryCount)
 				continue
@@ -524,5 +532,8 @@ func (handler *tccFenceWrapperHandler) drainCacheOnce() {
 			})
 		}
 		handler.cacheMutex.Unlock()
+		if exhausted > 0 && counter != nil {
+			txmetrics.Observe(func() { counter.Add(exhausted) })
+		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"sync"
 
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/protocol/connection"
 )
@@ -34,21 +35,44 @@ var (
 )
 
 func GetRmCacheInstance() *ResourceManagerCache {
-	if rmCacheInstance == nil {
-		onceRMFacade.Do(func() {
-			rmCacheInstance = &ResourceManagerCache{}
-		})
-	}
+	onceRMFacade.Do(func() {
+		rmCacheInstance = &ResourceManagerCache{}
+	})
 	return rmCacheInstance
 }
 
 type ResourceManagerCache struct {
 	// BranchType -> ResourceManagerCache
 	resourceManagerMap sync.Map
+	metricsMu          sync.RWMutex
+	metricsRegistry    metrics.Registry
+	metricsApplication string
+	metricsGroup       string
 }
 
 func (d *ResourceManagerCache) RegisterResourceManager(resourceManager ResourceManager) {
+	d.metricsMu.RLock()
+	registry := d.metricsRegistry
+	applicationID := d.metricsApplication
+	group := d.metricsGroup
+	d.metricsMu.RUnlock()
+	if registry != nil {
+		resourceManager = NewMetricsResourceManager(resourceManager, registry, applicationID, group)
+	}
 	d.resourceManagerMap.Store(resourceManager.GetBranchType(), resourceManager)
+}
+
+// ConfigureMetrics decorates resource managers as they are registered.
+// It must be called before the resource managers are initialized.
+func (d *ResourceManagerCache) ConfigureMetrics(registry metrics.Registry, applicationID, group string) {
+	if registry == nil {
+		registry = metrics.NoopRegistry
+	}
+	d.metricsMu.Lock()
+	d.metricsRegistry = registry
+	d.metricsApplication = applicationID
+	d.metricsGroup = group
+	d.metricsMu.Unlock()
 }
 
 func (d *ResourceManagerCache) UnregisterResourceManager(branchType branch.BranchType) {
@@ -61,6 +85,11 @@ func (d *ResourceManagerCache) GetResourceManager(branchType branch.BranchType) 
 		panic(fmt.Sprintf("No ResourceManagerCache for BranchType: %v", branchType))
 	}
 	return rm.(ResourceManager)
+}
+
+type resourceManagerReplay interface {
+	PrepareResourceReplay(func(Resource) error) func()
+	ReregisterResource(Resource) error
 }
 
 // RegisterCachedResources re-registers all resources with their resource managers.
@@ -83,10 +112,7 @@ func (d *ResourceManagerCache) RegisterCachedResources(conn connection.Connectio
 			return true
 		}
 
-		replayer, replayAware := resourceManager.(interface {
-			PrepareResourceReplay(func(Resource) error) func()
-			ReregisterResource(Resource) error
-		})
+		replayer, replayAware := resourceManager.(resourceManagerReplay)
 		register := resourceManager.RegisterResource
 		if replayAware {
 			register = replayer.ReregisterResource

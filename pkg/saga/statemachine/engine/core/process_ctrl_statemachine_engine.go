@@ -188,6 +188,12 @@ func (p ProcessCtrlStateMachineEngine) startInternal(ctx context.Context, stateM
 
 	processContext := processContextBuilder.WithStateMachineContextVariables(contextMap).Build()
 
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			process_ctrl.ReleaseActiveGauge(ctx, processContext)
+		}
+	}()
 	if stateMachineInstance.StateMachine().IsPersist() && p.StateMachineConfig.StateLogStore() != nil {
 		err := p.StateMachineConfig.StateLogStore().RecordStateMachineStarted(ctx, stateMachineInstance, processContext)
 		if err != nil {
@@ -206,11 +212,11 @@ func (p ProcessCtrlStateMachineEngine) startInternal(ctx context.Context, stateM
 		eventPublisher = p.StateMachineConfig.EventPublisher()
 	}
 
-	_, err = eventPublisher.PushEvent(ctx, processContext)
+	accepted, err := eventPublisher.PushEvent(ctx, processContext)
 	if err != nil {
 		return nil, err
 	}
-
+	handedOff = async && accepted
 	return stateMachineInstance, nil
 }
 

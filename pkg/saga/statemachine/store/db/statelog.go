@@ -129,6 +129,7 @@ func (s *StateLogStore) RecordStateMachineStarted(ctx context.Context, machineIn
 	var err error
 	defer func() {
 		if err != nil {
+			process_ctrl.ReleaseActiveGauge(ctx, context)
 			log.Errorf("record state machine start error: %v, StateMachine %s, XID: %s",
 				err, machineInstance.StateMachine().Name(), machineInstance.ID())
 		}
@@ -168,7 +169,8 @@ func (s *StateLogStore) RecordStateMachineStarted(ctx context.Context, machineIn
 		return err
 	}
 	if affected <= 0 {
-		return errors.New("affected rows is smaller than 0")
+		err = errors.New("affected rows is smaller than 0")
+		return err
 	}
 
 	log.Infof("RecordStateMachineStarted ok, SM=%s, XID=%s", machineInstance.StateMachine().Name(), machineInstance.ID())
@@ -223,6 +225,7 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 		s.ClearUp(context)
 	}()
 
+	defer process_ctrl.ReleaseActiveGauge(ctx, context)
 	endParams := machineInstance.EndParams()
 	if endParams != nil {
 		delete(endParams, constant.VarNameGlobalTx)

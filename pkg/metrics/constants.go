@@ -29,6 +29,8 @@ const (
 	TagKeyStatistic     = "statistic"
 	TagKeyStatus        = "status"
 	TagKeyRetry         = "retry"
+	TagKeyOperation     = "operation"
+	TagKeyBranchType    = "branchType"
 
 	RoleValueTC = "tc"
 	RoleValueTM = "tm"
@@ -51,4 +53,12 @@ const (
 
 	StatusValueAfterCommitted  = "AfterCommitted"
 	StatusValueAfterRollbacked = "AfterRollbacked"
+
+	OperationValueBegin          = "begin"
+	OperationValueCommit         = "commit"
+	OperationValueRollback       = "rollback"
+	OperationValueRegister       = "register"
+	OperationValueReport         = "report"
+	OperationValueBranchCommit   = "branch_commit"
+	OperationValueBranchRollback = "branch_rollback"
 )

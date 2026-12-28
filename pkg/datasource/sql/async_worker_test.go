@@ -25,11 +25,13 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
+	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
+	"seata.apache.org/seata-go/v2/pkg/rm"
+	"seata.apache.org/seata-go/v2/pkg/util/fanout"
 )
 
 func TestAsyncWorker_Lifecycle(t *testing.T) {
@@ -44,7 +46,8 @@ func TestAsyncWorker_Lifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Pass nil as sourceManager since we don't process tasks in this test
-	_ = NewAsyncWorker(ctx, prometheus.NewRegistry(), cfg, nil)
+	worker := NewAsyncWorker(ctx, compact.NewRegistry(), cfg, nil)
+	defer worker.commitWorker.Close()
 
 	// Allow it to run for a bit
 	time.Sleep(100 * time.Millisecond)
@@ -69,10 +72,11 @@ func (m *deleteUndoManager) BatchDeleteUndoLog(xids []string, branchIDs []int64,
 func TestAsyncWorkerUsesResourceUndoManagerAndRetriesDeletion(t *testing.T) {
 	manager := &ATSourceManager{}
 	worker := &AsyncWorker{
-		resourceMgr:      manager,
-		commitQueue:      make(chan phaseTwoContext, 2),
-		rePutBackToQueue: prometheus.NewCounter(prometheus.CounterOpts{Name: "undo_retry_test"}),
+		resourceMgr: manager,
+		commitQueue: make(chan phaseTwoContext, 2),
 	}
+	registry := compact.NewRegistry()
+	worker.initMetrics(registry)
 	addResource := func(id, query string) sqlmock.Sqlmock {
 		t.Helper()
 		db, mock, err := sqlmock.New()
@@ -94,10 +98,42 @@ func TestAsyncWorkerUsesResourceUndoManagerAndRetriesDeletion(t *testing.T) {
 	worker.dealWithGroupedContexts(a.ResourceID, []phaseTwoContext{a})
 	worker.dealWithGroupedContexts(b.ResourceID, []phaseTwoContext{b})
 	require.Len(t, worker.commitQueue, 1)
+	queueLength := func() float64 {
+		for _, m := range registry.Measure() {
+			if m.Id.Name == "async_worker_receive_channel_length" {
+				return m.Value
+			}
+		}
+		return -1
+	}
+	require.Equal(t, float64(1), queueLength())
 	retry := <-worker.commitQueue
 	require.Equal(t, a, retry)
 	worker.dealWithGroupedContexts(retry.ResourceID, []phaseTwoContext{retry})
 	require.Empty(t, worker.commitQueue)
+	_, err := worker.BranchCommit(context.Background(), rm.BranchResource{})
+	require.NoError(t, err)
+	_, err = worker.BranchCommit(context.Background(), rm.BranchResource{})
+	require.NoError(t, err)
+	worker.commitWorker = fanout.New("closed")
+	require.NoError(t, worker.commitWorker.Close())
+	batch := []phaseTwoContext{a}
+	worker.doBranchCommit(&batch)
+	values := map[string]float64{}
+	for _, m := range registry.Measure() {
+		values[m.Id.Name] = m.Value
+	}
+	require.Equal(t, map[string]float64{
+		"async_worker_branch_commit_total":          2,
+		"async_worker_branch_commit_failure_total":  1,
+		"async_worker_receive_channel_length":       2,
+		"async_worker_commit_failure_retry_counter": 1,
+	}, values)
+	worker.conf = AsyncWorkerConfig{BufferLimit: 10, BufferCleanInterval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go worker.run(ctx)
+	require.Eventually(t, func() bool { return queueLength() == 0 && len(worker.commitQueue) == 0 }, time.Second, time.Millisecond)
 	require.NoError(t, mockA.ExpectationsWereMet())
 	require.NoError(t, mockB.ExpectationsWereMet())
 }

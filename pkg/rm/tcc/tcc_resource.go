@@ -27,9 +27,11 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence"
 
 	"seata.apache.org/seata-go/v2/pkg/constant"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/enum"
+	"seata.apache.org/seata-go/v2/pkg/rm/tcc/fence/handler"
 	"seata.apache.org/seata-go/v2/pkg/tm"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
@@ -72,6 +74,12 @@ func (t *TCCResource) GetBranchType() branch.BranchType {
 }
 
 func InitTCC(cfg fence.Config) {
+	InitTCCWithMetrics(cfg, metrics.NoopRegistry)
+}
+
+// InitTCCWithMetrics initializes the TCC resource manager with the supplied registry.
+func InitTCCWithMetrics(cfg fence.Config, registry metrics.Registry) {
+	handler.GetFenceHandler().ConfigureMetrics(registry)
 	fence.InitFenceConfig(cfg)
 	rm.GetRmCacheInstance().RegisterResourceManager(GetTCCResourceManagerInstance())
 }

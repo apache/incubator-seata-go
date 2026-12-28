@@ -20,15 +20,14 @@ package sql
 import (
 	"context"
 	"flag"
+	"sync"
 	"time"
 
-	"seata.apache.org/seata-go/v2/pkg/rm"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
+	"seata.apache.org/seata-go/v2/pkg/internal/txmetrics"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
+	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/util/fanout"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
@@ -63,13 +62,14 @@ type AsyncWorker struct {
 	resourceMgr  datasource.DataSourceManager
 	commitWorker *fanout.Fanout
 
-	branchCommitTotal          prometheus.Counter
-	doBranchCommitFailureTotal prometheus.Counter
-	receiveChanLength          prometheus.Gauge
-	rePutBackToQueue           prometheus.Counter
+	branchCommitTotal          metrics.Counter
+	doBranchCommitFailureTotal metrics.Counter
+	receiveChanLength          metrics.Gauge
+	queueGaugeMu               sync.Mutex
+	rePutBackToQueue           metrics.Counter
 }
 
-func NewAsyncWorker(ctx context.Context, prom prometheus.Registerer, conf AsyncWorkerConfig, sourceManager datasource.DataSourceManager) *AsyncWorker {
+func NewAsyncWorker(ctx context.Context, registry metrics.Registry, conf AsyncWorkerConfig, sourceManager datasource.DataSourceManager) *AsyncWorker {
 	var asyncWorker AsyncWorker
 	asyncWorker.conf = conf
 	asyncWorker.commitQueue = make(chan phaseTwoContext, asyncWorker.conf.ReceiveChanSize)
@@ -79,26 +79,22 @@ func NewAsyncWorker(ctx context.Context, prom prometheus.Registerer, conf AsyncW
 		fanout.WithBuffer(asyncWorker.conf.CommitWorkerBufferSize),
 	)
 
-	asyncWorker.branchCommitTotal = promauto.With(prom).NewCounter(prometheus.CounterOpts{
-		Name: "async_worker_branch_commit_total",
-		Help: "the total count of branch commit total count",
-	})
-	asyncWorker.doBranchCommitFailureTotal = promauto.With(prom).NewCounter(prometheus.CounterOpts{
-		Name: "async_worker_branch_commit_failure_total",
-		Help: "the total count of branch commit failure count",
-	})
-	asyncWorker.receiveChanLength = promauto.With(prom).NewGauge(prometheus.GaugeOpts{
-		Name: "async_worker_receive_channel_length",
-		Help: "the current length of the receive channel size",
-	})
-	asyncWorker.rePutBackToQueue = promauto.With(prom).NewCounter(prometheus.CounterOpts{
-		Name: "async_worker_commit_failure_retry_counter",
-		Help: "the counter of commit failure retry counter",
-	})
-
+	asyncWorker.initMetrics(registry)
 	go asyncWorker.run(ctx)
 
 	return &asyncWorker
+}
+
+func (aw *AsyncWorker) initMetrics(registry metrics.Registry) {
+	if registry == nil {
+		registry = metrics.NoopRegistry
+	}
+	txmetrics.Observe(func() {
+		aw.branchCommitTotal = registry.Counter(metrics.Id{Name: "async_worker_branch_commit_total"})
+		aw.doBranchCommitFailureTotal = registry.Counter(metrics.Id{Name: "async_worker_branch_commit_failure_total"})
+		aw.receiveChanLength = registry.Gauge(metrics.Id{Name: "async_worker_receive_channel_length"})
+		aw.rePutBackToQueue = registry.Counter(metrics.Id{Name: "async_worker_commit_failure_retry_counter"})
+	})
 }
 
 // BranchCommit commit branch transaction
@@ -109,16 +105,29 @@ func (aw *AsyncWorker) BranchCommit(ctx context.Context, req rm.BranchResource) 
 		ResourceID: req.ResourceId,
 	}
 
-	aw.branchCommitTotal.Add(1)
+	txmetrics.Observe(func() { aw.branchCommitTotal.Add(1) })
 
 	select {
 	case aw.commitQueue <- phaseCtx:
+		aw.updateQueueLength()
 	case <-ctx.Done():
 	}
 
-	aw.receiveChanLength.Add(float64(len(aw.commitQueue)))
-
 	return branch.BranchStatusPhasetwoCommitted, nil
+}
+
+func (aw *AsyncWorker) updateQueueLength() {
+	txmetrics.Observe(func() {
+		// Serialize sampling and publication so a stale sample cannot win a race.
+		aw.queueGaugeMu.Lock()
+		defer aw.queueGaugeMu.Unlock()
+		aw.receiveChanLength.Set(float64(len(aw.commitQueue)))
+	})
+}
+
+func (aw *AsyncWorker) requeue(phaseCtx phaseTwoContext) {
+	aw.commitQueue <- phaseCtx
+	aw.updateQueueLength()
 }
 
 func (aw *AsyncWorker) run(ctx context.Context) {
@@ -128,6 +137,7 @@ func (aw *AsyncWorker) run(ctx context.Context) {
 	for {
 		select {
 		case phaseCtx := <-aw.commitQueue:
+			aw.updateQueueLength()
 			phaseCtxs = append(phaseCtxs, phaseCtx)
 			if len(phaseCtxs) >= aw.conf.BufferLimit*2/3 {
 				aw.doBranchCommit(&phaseCtxs)
@@ -172,7 +182,7 @@ func (aw *AsyncWorker) doBranchCommit(phaseCtxs *[]phaseTwoContext) {
 	}
 
 	if err := aw.commitWorker.Do(context.Background(), doBranchCommit); err != nil {
-		aw.doBranchCommitFailureTotal.Add(1)
+		txmetrics.Observe(func() { aw.doBranchCommitFailureTotal.Add(1) })
 		log.Errorf("do branch commit err:%v,phaseCtxs=%v", err, phaseCtxs)
 	}
 }
@@ -182,8 +192,8 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 	res, ok := val.(*DBResource)
 	if !ok || res == nil || res.undoLogMgr == nil {
 		for i := range phaseCtxs {
-			aw.rePutBackToQueue.Add(1)
-			aw.commitQueue <- phaseCtxs[i]
+			txmetrics.Observe(func() { aw.rePutBackToQueue.Add(1) })
+			aw.requeue(phaseCtxs[i])
 		}
 		return
 	}
@@ -191,7 +201,7 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 	conn, err := res.db.Conn(context.Background())
 	if err != nil {
 		for i := range phaseCtxs {
-			aw.commitQueue <- phaseCtxs[i]
+			aw.requeue(phaseCtxs[i])
 		}
 		return
 	}
@@ -201,8 +211,8 @@ func (aw *AsyncWorker) dealWithGroupedContexts(resID string, phaseCtxs []phaseTw
 	for i := range phaseCtxs {
 		phaseCtx := phaseCtxs[i]
 		if err := res.undoLogMgr.BatchDeleteUndoLog([]string{phaseCtx.Xid}, []int64{phaseCtx.BranchID}, conn); err != nil {
-			aw.rePutBackToQueue.Add(1)
-			aw.commitQueue <- phaseCtx
+			txmetrics.Observe(func() { aw.rePutBackToQueue.Add(1) })
+			aw.requeue(phaseCtx)
 		}
 	}
 }

@@ -17,6 +17,8 @@
 
 package rm
 
+import "seata.apache.org/seata-go/v2/pkg/metrics"
+
 var rmConfig RmConfig
 
 type RmConfig struct {
@@ -29,6 +31,16 @@ type RmConfig struct {
 // InitRmClient init seata rm client
 func InitRm(cfg RmConfig) {
 	rmConfig = cfg
+}
+
+// InitRmWithMetrics initializes RM configuration, wraps remoting calls, and
+// configures metrics for resource managers registered afterward.
+func InitRmWithMetrics(cfg RmConfig, remoting RMRemoting, registry metrics.Registry) {
+	InitRm(cfg)
+	if remoting != nil {
+		SetRMRemotingInstance(NewMetricsRMRemoting(remoting, registry))
+	}
+	GetRmCacheInstance().ConfigureMetrics(registry, cfg.ApplicationID, cfg.TxServiceGroup)
 }
 
 func GetRmConfig() RmConfig {

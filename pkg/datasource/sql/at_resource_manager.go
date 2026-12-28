@@ -22,16 +22,20 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/prometheus/client_golang/prometheus"
-
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
+	"seata.apache.org/seata-go/v2/pkg/metrics"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	serr "seata.apache.org/seata-go/v2/pkg/util/errors"
 )
 
 func InitAT(cfg undo.Config, asyncCfg AsyncWorkerConfig) {
+	InitATWithMetrics(cfg, asyncCfg, metrics.NoopRegistry)
+}
+
+// InitATWithMetrics initializes the AT resource manager with the supplied registry.
+func InitATWithMetrics(cfg undo.Config, asyncCfg AsyncWorkerConfig, registry metrics.Registry) {
 	atSourceManager := &ATSourceManager{
 		resourceCache: sync.Map{},
 		basic:         datasource.NewBasicSourceManager(),
@@ -39,7 +43,7 @@ func InitAT(cfg undo.Config, asyncCfg AsyncWorkerConfig) {
 	}
 
 	undo.InitUndoConfig(cfg)
-	atSourceManager.worker = NewAsyncWorker(context.Background(), prometheus.DefaultRegisterer, asyncCfg, atSourceManager)
+	atSourceManager.worker = NewAsyncWorker(context.Background(), registry, asyncCfg, atSourceManager)
 	rm.GetRmCacheInstance().RegisterResourceManager(atSourceManager)
 }
 

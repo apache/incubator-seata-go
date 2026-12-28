@@ -21,11 +21,9 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/bluele/gcache"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -34,9 +32,9 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	xares "seata.apache.org/seata-go/v2/pkg/datasource/sql/xa"
+	"seata.apache.org/seata-go/v2/pkg/metrics/registry/compact"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
-	"seata.apache.org/seata-go/v2/pkg/remoting/getty"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	gettyrm "seata.apache.org/seata-go/v2/pkg/rm/remoting/getty"
 )
@@ -162,22 +160,21 @@ func TestXAResourceManager_LockQuery(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			patches := gomonkey.ApplyMethod(reflect.TypeOf(getty.GetGettyRemotingClient()), "SendSyncRequest",
-				func(_ *getty.GettyRemotingClient, msg interface{}) (interface{}, error) {
-					req, ok := msg.(message.GlobalLockQueryRequest)
-					if assert.True(t, ok) {
-						assert.Equal(t, param.BranchType, req.BranchType)
-						assert.Equal(t, param.ResourceId, req.ResourceId)
-						assert.Equal(t, param.Xid, req.Xid)
-						assert.Equal(t, param.LockKeys, req.LockKey)
-					}
-					return tt.resp, tt.respErr
-				})
-			defer patches.Reset()
-
-			xaManager := &XAResourceManager{rmRemoting: &gettyrm.GettyRMRemoting{}}
+			registry := compact.NewRegistry()
+			remote := gettyrm.NewGettyRMRemoting(func(msg interface{}) (interface{}, error) {
+				req, ok := msg.(message.GlobalLockQueryRequest)
+				if assert.True(t, ok) {
+					assert.Equal(t, param.BranchType, req.BranchType)
+					assert.Equal(t, param.ResourceId, req.ResourceId)
+					assert.Equal(t, param.Xid, req.Xid)
+					assert.Equal(t, param.LockKeys, req.LockKey)
+				}
+				return tt.resp, tt.respErr
+			})
+			xaManager := &XAResourceManager{rmRemoting: rm.NewMetricsRMRemoting(remote, registry)}
 
 			got, err := xaManager.LockQuery(context.Background(), param)
+			assert.Empty(t, registry.Measure())
 
 			assert.Equal(t, tt.want, got)
 			if tt.wantErr == "" {
