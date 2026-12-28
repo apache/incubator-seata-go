@@ -29,18 +29,24 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
+func withTransactionXID(ctx context.Context) context.Context {
+	if !tm.IsSeataContext(ctx) {
+		return ctx
+	}
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		md = metadata.MD{}
+	}
+	md.Set(constant.XidKey, tm.GetXID(ctx))
+	return metadata.NewOutgoingContext(ctx, md)
+}
+
 // ClientTransactionInterceptor is client interceptor of grpc,
 // it's function is obtain xid in SeataContext,
 // and put it in the http header.
 func ClientTransactionInterceptor(ctx context.Context, method string, req, reply interface{},
 	cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	// set the XID when intercepting a client request and release it directly when intercepting a response
-	if tm.IsSeataContext(ctx) {
-		xid := tm.GetXID(ctx)
-		header := make(map[string]string)
-		header[constant.XidKey] = xid
-		ctx = metadata.NewOutgoingContext(ctx, metadata.New(header))
-	}
+	ctx = withTransactionXID(ctx)
 
 	start := time.Now()
 	err := invoker(ctx, method, req, reply, cc, opts...)
@@ -52,13 +58,7 @@ func ClientTransactionInterceptor(ctx context.Context, method string, req, reply
 
 func ClientTransactionStreamInterceptor(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn,
 	method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	// Injects the global transaction XID into the outgoing gRPC metadata for distributed transaction propagation.
-	if tm.IsSeataContext(ctx) {
-		xid := tm.GetXID(ctx)
-		header := make(map[string]string)
-		header[constant.XidKey] = xid
-		ctx = metadata.NewOutgoingContext(ctx, metadata.New(header))
-	}
+	ctx = withTransactionXID(ctx)
 
 	start := time.Now()
 	stream, err := streamer(ctx, desc, cc, method, opts...)

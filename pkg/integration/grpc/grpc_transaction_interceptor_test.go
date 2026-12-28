@@ -351,3 +351,45 @@ func TestClientAndServerInterceptor_Integration(t *testing.T) {
 	serverXid := tm.GetXID(serverCtx)
 	assert.Equal(t, "integration-xid-999", serverXid)
 }
+
+func TestClientInterceptorsPreserveOutgoingMetadata(t *testing.T) {
+	ctx := tm.InitSeataContext(context.Background())
+	tm.SetXID(ctx, "current")
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "token", constant.XidKey, "old"))
+	ctx = metadata.AppendToOutgoingContext(ctx, "trace-id", "abc", constant.XidKey, "stale")
+
+	before, _ := metadata.FromOutgoingContext(ctx)
+	check := func(t *testing.T, outgoing context.Context) {
+		t.Helper()
+		if outgoing == nil {
+			t.Fatal("interceptor did not forward the call")
+		}
+		md, _ := metadata.FromOutgoingContext(outgoing)
+		assert.Equal(t, []string{"token"}, md.Get("authorization"))
+		assert.Equal(t, []string{"abc"}, md.Get("trace-id"))
+		assert.Equal(t, []string{"current"}, md.Get(constant.XidKey))
+		original, _ := metadata.FromOutgoingContext(ctx)
+		assert.Equal(t, before, original)
+	}
+
+	t.Run("unary", func(t *testing.T) {
+		var captured context.Context
+		invoke := func(outgoing context.Context, _ string, _, _ interface{}, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			captured = outgoing
+			return nil
+		}
+		assert.NoError(t, ClientTransactionInterceptor(ctx, "/test.Service/Method", nil, nil, nil, invoke))
+		check(t, captured)
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		var captured context.Context
+		stream := func(outgoing context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+			captured = outgoing
+			return nil, nil
+		}
+		_, err := ClientTransactionStreamInterceptor(ctx, nil, nil, "/test.Service/Stream", stream)
+		assert.NoError(t, err)
+		check(t, captured)
+	})
+}
