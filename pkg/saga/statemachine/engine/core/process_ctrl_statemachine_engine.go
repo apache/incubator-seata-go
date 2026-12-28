@@ -280,7 +280,10 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 
 	originStateName := pcext.GetOriginStateName(lastForwardState)
 	lastState := stateMachineInstance.StateMachine().State(originStateName)
-	loop := pcext.GetLoopConfig(ctx, context, lastState)
+	loop, err := pcext.GetLoopConfig(ctx, context, lastState)
+	if err != nil {
+		return nil, err
+	}
 	if loop != nil && lastForwardState.Status() == statelang.SU {
 		lastForwardState = p.findOutLastNeedForwardStateInstance(ctx, context)
 	}
@@ -330,7 +333,10 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 	if err != nil {
 		return nil, err
 	}
-	loop = pcext.GetLoopConfig(ctx, context, curState)
+	loop, err = pcext.GetLoopConfig(ctx, context, curState)
+	if err != nil {
+		return nil, err
+	}
 	if loop != nil {
 		inst.SetTemporaryState(state.NewLoopStartStateImpl())
 	}

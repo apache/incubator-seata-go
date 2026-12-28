@@ -136,8 +136,12 @@ func (s *StateMachineProcessHandler) Process(ctx context.Context, processContext
 			var exprResolver expr.ExpressionResolver = cfg.ExpressionResolver()
 			// use all variables in process context for expression scope
 			variables := processContext.GetVariables()
-			inputParams := CreateInputParams(processContext, exprResolver, stInst, svc.AbstractTaskState, variables)
-			processContext.SetVariable(constant.VarNameInputParams, inputParams)
+			inputParams, inputErr := CreateInputParams(processContext, exprResolver, stInst, svc.AbstractTaskState, variables)
+			if inputErr != nil {
+				processContext.SetVariable(constant.VarNameInputParams, inputErr)
+			} else {
+				processContext.SetVariable(constant.VarNameInputParams, inputParams)
+			}
 		}
 	}
 	// Assign a temporary ID key for list/map tracking

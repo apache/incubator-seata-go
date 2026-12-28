@@ -28,9 +28,9 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
-func GetLoopConfig(ctx context.Context, processContext process_ctrl.ProcessContext, currentState statelang.State) state.Loop {
+func GetLoopConfig(ctx context.Context, processContext process_ctrl.ProcessContext, currentState statelang.State) (state.Loop, error) {
 	if !matchLoop(currentState) {
-		return nil
+		return nil, nil
 	}
 	// Extract underlying AbstractTaskState pointer safely
 	var task *state.AbstractTaskState
@@ -44,32 +44,38 @@ func GetLoopConfig(ctx context.Context, processContext process_ctrl.ProcessConte
 			task = s.ServiceTaskStateImpl.AbstractTaskState
 		}
 	default:
-		return nil
+		return nil, nil
 	}
 	if task == nil || task.Loop() == nil {
-		return nil
+		return nil, nil
 	}
 
 	loop := task.Loop()
 	collectionName := loop.Collection()
 	if collectionName == "" {
-		return nil
+		return nil, nil
 	}
 
 	stateMachineInstance := processContext.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
 	stateMachineConfig := processContext.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig)
-	expression := CreateValueExpression(stateMachineConfig.ExpressionResolver(), collectionName)
-	collection := GetValue(expression, stateMachineInstance.Context(), nil)
+	expression, err := CreateValueExpression(stateMachineConfig.ExpressionResolver(), collectionName)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := GetValue(expression, stateMachineInstance.Context(), nil)
+	if err != nil {
+		return nil, err
+	}
 	if collection == nil {
 		log.Warn("State [{}] loop collection param [{}] invalid", currentState.Name(), collectionName)
-		return nil
+		return nil, nil
 	}
 	if collectionList, ok := collection.([]any); ok && len(collectionList) > 0 {
 		current := GetCurrentLoopContextHolder(ctx, processContext, true)
 		current.SetCollection(collection)
-		return loop
+		return loop, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func matchLoop(currentState statelang.State) bool {

@@ -52,6 +52,17 @@ func TestParseExpressionStruct(t *testing.T) {
 			expectError: false,
 		},
 		{
+			expressionStr: "$ty}pe{content}",
+			expected: &ExpressionStruct{
+				typeStart: 0,
+				typeEnd:   6,
+				typ:       "ty}pe",
+				end:       14,
+				content:   "content",
+			},
+			expectError: false,
+		},
+		{
 			expressionStr: "invalid expression",
 			expected:      nil,
 			expectError:   true,
@@ -66,5 +77,27 @@ func TestParseExpressionStruct(t *testing.T) {
 			assert.NotNil(t, result, "Expected a non-nil result for input '%s'", test.expressionStr)
 			assert.Equal(t, *test.expected, *result, "Expected result %+v, got %+v for input '%s'", test.expected, result, test.expressionStr)
 		}
+	}
+}
+
+func TestParseExpressionStruct_Malformed(t *testing.T) {
+	tests := []struct {
+		name          string
+		expressionStr string
+	}{
+		{name: "empty", expressionStr: ""},
+		{name: "missing closing brace", expressionStr: "$type{abc"},
+		{name: "missing closing brace with dot in content", expressionStr: "$type{a.b"},
+		{name: "closing brace only before opening brace", expressionStr: "$ty}pe{abc"},
+		{name: "dollar sign not at start", expressionStr: "a$type{abc}"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.NotPanics(t, func() {
+				result, err := parseExpressionStruct(test.expressionStr)
+				assert.Error(t, err)
+				assert.Nil(t, result)
+			})
+		})
 	}
 }

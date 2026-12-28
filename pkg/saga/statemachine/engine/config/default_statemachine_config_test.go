@@ -163,6 +163,18 @@ func TestGetDefaultExpressionFactory(t *testing.T) {
 	assert.Nil(t, unknownFactory, "An unknown expression type should return nil")
 }
 
+func TestEvaluateExpression_Malformed(t *testing.T) {
+	config, err := NewDefaultStateMachineConfig()
+	assert.NoError(t, err)
+
+	for _, expression := range []string{"$el{elContext.a", "a$el{elContext.a}"} {
+		assert.NotPanics(t, func() {
+			_, err = config.EvaluateExpression(expression, map[string]any{"a": 1})
+		}, expression)
+		assert.ErrorContains(t, err, "failed to parse expression")
+	}
+}
+
 func TestGetServiceInvoker(t *testing.T) {
 	os.Unsetenv("SEATA_STATE_MACHINE_RESOURCES")
 

@@ -101,6 +101,10 @@ func (s *ServiceTaskStateHandler) Process(ctx context.Context, processContext pr
 
 	var input []any
 	if raw := processContext.GetVariable(constant.VarNameInputParams); raw != nil {
+		if inputErr, ok := raw.(error); ok {
+			handleResultErr(inputErr)
+			return nil
+		}
 		if v, ok := raw.([]any); ok {
 			input = v
 		} else {
