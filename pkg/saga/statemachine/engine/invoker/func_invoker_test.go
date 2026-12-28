@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/state"
@@ -129,6 +130,43 @@ func TestFuncInvokerInvokeFailed(t *testing.T) {
 				t.Errorf("expected error: %v, got: %v", tt.expectErr, err)
 			}
 		})
+	}
+}
+
+func TestFuncInvokerReportsBusinessPanic(t *testing.T) {
+	invoker := NewFuncInvoker()
+	invoker.RegisterService("panic-service", NewFuncService("panic-service", func() (string, error) {
+		panic("business failure")
+	}))
+	task := state.NewServiceTaskStateImpl()
+	task.SetServiceName("panic-service")
+	task.SetServiceMethod("Run")
+	values, err := invoker.Invoke(context.Background(), nil, task)
+	if err == nil || !strings.Contains(err.Error(), "business failure") {
+		t.Fatalf("business panic must be returned as an error, got values=%v err=%v", values, err)
+	}
+}
+
+func TestFuncInvokerRetriesBusinessPanic(t *testing.T) {
+	invoker := NewFuncInvoker()
+	calls := 0
+	invoker.RegisterService("panic-service", NewFuncService("panic-service", func() (string, error) {
+		calls++
+		panic("business failure")
+	}))
+	task := state.NewServiceTaskStateImpl()
+	task.SetServiceName("panic-service")
+	task.SetServiceMethod("Run")
+	retry := &state.RetryImpl{}
+	retry.SetExceptions([]string{"business failure"})
+	retry.SetMaxAttempt(1)
+	task.SetRetry([]state.Retry{retry})
+	values, err := invoker.Invoke(context.Background(), nil, task)
+	if err == nil || !strings.Contains(err.Error(), "business failure") {
+		t.Fatalf("retried business panic must be returned as an error, got values=%v err=%v", values, err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected one retry, got %d calls", calls)
 	}
 }
 
