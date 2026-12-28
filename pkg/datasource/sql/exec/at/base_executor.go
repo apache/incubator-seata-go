@@ -107,7 +107,9 @@ func (*baseExecutor) GetScanSlice(columnNames []string, tableMeta *types.TableMe
 				scanSlice = append(scanSlice, &scanVal)
 			}
 		default:
-			scanVal := sql.RawBytes{}
+			// The image outlives the rows, so the bytes must be copied.
+			// sql.RawBytes would keep pointing at the driver's read buffer.
+			var scanVal []byte
 			scanSlice = append(scanSlice, &scanVal)
 		}
 	}
