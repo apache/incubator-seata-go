@@ -19,6 +19,7 @@ package base
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -1574,6 +1575,68 @@ func TestBaseUndoLogManager_HasUndoLogTable(t *testing.T) {
 
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestUndoRestoresStringThatIsValidBase64(t *testing.T) {
+	originalConfig := undo.UndoConfig
+	undo.UndoConfig = undo.Config{LogSerialization: "json", DataValidation: true}
+	t.Cleanup(func() { undo.UndoConfig = originalConfig })
+
+	idMeta := types.ColumnMeta{ColumnName: "id", DatabaseTypeString: "BIGINT"}
+	meta := &types.TableMeta{
+		TableName:   "orders",
+		ColumnNames: []string{"id", "status"},
+		Columns: map[string]types.ColumnMeta{
+			"id":     idMeta,
+			"status": {ColumnName: "status", DatabaseTypeString: "VARCHAR"},
+		},
+		Indexs: map[string]types.IndexMeta{
+			"PRIMARY": {IType: types.IndexTypePrimaryKey, Columns: []types.ColumnMeta{idMeta}},
+		},
+	}
+	key := &types.TableMetaKey{DBName: "shop", TableName: "orders"}
+	image := func(status string) *types.RecordImage {
+		return &types.RecordImage{
+			TableName: "orders", TableMetaKey: key, SQLType: types.SQLTypeUpdate,
+			Rows: []types.RowImage{{Columns: []types.ColumnImage{
+				{ColumnName: "status", ColumnType: types.JDBCTypeVarchar, Value: status},
+				{KeyType: types.IndexTypePrimaryKey, ColumnName: "id", ColumnType: types.JDBCTypeBigInt, Value: int64(1)},
+			}}},
+		}
+	}
+	// Both values are valid base64.
+	images := &types.RoundRecordImage{}
+	images.AppendBeofreImage(image("paid"))
+	images.AppendAfterImage(image("done"))
+
+	var undoContext, rollbackInfo []byte
+	conn := &mockDriverConn{prepareFunc: func(string) (driver.Stmt, error) {
+		return &mockDriverStmt{execFunc: func(args []driver.Value) (driver.Result, error) {
+			undoContext, rollbackInfo = args[2].([]byte), args[3].([]byte)
+			return &mockDriverResult{}, nil
+		}}, nil
+	}}
+	manager := NewBaseUndoLogManager()
+	assert.NoError(t, manager.FlushUndoLog(&types.TransactionContext{XID: "xid", BranchID: 1, RoundImages: images}, conn))
+
+	db, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer db.Close()
+	mock.ExpectBegin()
+	mock.ExpectPrepare("SELECT").ExpectQuery().WithArgs(int64(1), "xid").WillReturnRows(
+		sqlmock.NewRows([]string{"branch_id", "xid", "context", "rollback_info", "log_status"}).
+			AddRow(1, "xid", undoContext, rollbackInfo, undo.UndoLogStatusNormal))
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+		sqlmock.NewColumn("status").OfType("VARCHAR", sql.RawBytes{}),
+		sqlmock.NewColumn("id").OfType("BIGINT", int64(0)),
+	).AddRow("done", int64(1)))
+	mock.ExpectPrepare("UPDATE").ExpectExec().WithArgs("paid", int64(1)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectPrepare("DELETE").ExpectExec().WithArgs(int64(1), "xid").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err = manager.Undo(context.Background(), types.DBTypeMySQL, "xid", 1, db, "shop", &tableMetaReaderStub{meta: meta})
+	assert.NoError(t, err)
+	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
 // Mock implementations for driver interfaces

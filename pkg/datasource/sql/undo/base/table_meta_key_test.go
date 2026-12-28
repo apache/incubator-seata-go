@@ -32,6 +32,7 @@ import (
 )
 
 type tableMetaReaderStub struct {
+	meta        *types.TableMeta
 	key         types.TableMetaKey
 	resolvedKey types.TableMetaKey
 	ref         types.TableRef
@@ -45,7 +46,7 @@ func (r *tableMetaReaderStub) ResolveTableMetaKey(_ context.Context, _ driver.Co
 
 func (r *tableMetaReaderStub) GetTableMeta(_ context.Context, key types.TableMetaKey) (*types.TableMeta, error) {
 	r.key = key
-	return nil, r.err
+	return r.meta, r.err
 }
 
 func TestFlushUndoLogPersistsTableMetaKey(t *testing.T) {

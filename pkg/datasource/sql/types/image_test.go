@@ -53,6 +53,31 @@ func TestColumnImage_UnmarshalJSON(t *testing.T) {
 			expectValue: "Seata-go",
 		},
 		{
+			name:        "test-char-valid-base64",
+			image:       &ColumnImage{ColumnType: JDBCTypeChar, Value: "paid"},
+			expectValue: "paid",
+		},
+		{
+			name:        "test-varchar-valid-base64",
+			image:       &ColumnImage{ColumnType: JDBCTypeVarchar, Value: "user1234"},
+			expectValue: "user1234",
+		},
+		{
+			name:        "test-text-valid-base64",
+			image:       &ColumnImage{ColumnType: JDBCTypeLongVarchar, Value: "c2VhdGE="},
+			expectValue: "c2VhdGE=",
+		},
+		{
+			name:        "test-varchar-invalid-base64",
+			image:       &ColumnImage{ColumnType: JDBCTypeVarchar, Value: "hello, 世界"},
+			expectValue: "hello, 世界",
+		},
+		{
+			name:        "test-varchar-empty",
+			image:       &ColumnImage{ColumnType: JDBCTypeVarchar, Value: ""},
+			expectValue: "",
+		},
+		{
 			name: "test-int",
 			image: &ColumnImage{
 				KeyType:    IndexTypeNull,

@@ -199,8 +199,16 @@ func (c *ColumnImage) MarshalJSON() ([]byte, error) {
 		return json.Marshal(*c)
 	}
 	value := c.Value
-	if t, ok := c.Value.(time.Time); ok {
-		value = t.Format(time.RFC3339Nano)
+	switch v := c.Value.(type) {
+	case time.Time:
+		value = v.Format(time.RFC3339Nano)
+	case string:
+		switch c.ColumnType {
+		case JDBCTypeChar, JDBCTypeVarchar, JDBCTypeLongVarchar:
+			// UnmarshalJSON decodes these types as base64, so text such as "paid"
+			// must not be written as is. A byte slice is marshaled as base64.
+			value = []byte(v)
+		}
 	}
 	return json.Marshal(&columnImageAlias{
 		KeyType:    c.KeyType,
