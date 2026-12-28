@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
@@ -47,15 +49,40 @@ func (f *postgresXAResourceFactory) CreateErrorClassifier() XAErrorClassifier {
 // PostgresXAErrorClassifier classifies PostgreSQL-specific XA errors.
 type PostgresXAErrorClassifier struct{}
 
+var (
+	_ XAErrorClassifier         = (*PostgresXAErrorClassifier)(nil)
+	_ XACommitErrorClassifier   = (*PostgresXAErrorClassifier)(nil)
+	_ XARollbackErrorClassifier = (*PostgresXAErrorClassifier)(nil)
+)
+
 func (c *PostgresXAErrorClassifier) IsAlreadyEnded(err error) bool {
-	// TODO: check pgconn.PgError SQLSTATE "42704" / "55000"
+	// 42704 is also used for unrelated objects. 55000 can mean a busy
+	// prepared transaction or disabled two-phase commit.
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr == nil || pgErr.Code != "42704" {
+		return false
+	}
+	if pgErr.Routine != "" {
+		return pgErr.Routine == "LockGXact"
+	}
+	rest, ok := strings.CutPrefix(pgErr.Message, `prepared transaction with identifier "`)
+	return ok && strings.HasSuffix(rest, `" does not exist`)
+}
+
+// A missing prepared transaction gives no evidence of which outcome occurred.
+// Override both phase-two fallbacks to IsAlreadyEnded.
+func (c *PostgresXAErrorClassifier) IsAlreadyCommitted(err error) bool {
+	return false
+}
+
+func (c *PostgresXAErrorClassifier) IsAlreadyRollbacked(err error) bool {
 	return false
 }
 
 // PostgresXAConn implements XAResource for PostgreSQL using native 2PC.
 //
 // Key differences from MySQL XA:
-//   - Start/End are no-ops (PostgreSQL uses regular BEGIN, no XA START/END).
+//   - Start uses BEGIN and End is a no-op.
 //   - XAPrepare → PREPARE TRANSACTION 'xid'
 //   - Commit    → COMMIT PREPARED 'xid'
 //   - Rollback  → ROLLBACK PREPARED 'xid'
@@ -113,9 +140,7 @@ func (c *PostgresXAConn) XAPrepare(ctx context.Context, xid string) error {
 	}
 
 	query := "PREPARE TRANSACTION " + quotePostgresXID(xid)
-	conn, _ := c.Conn.(driver.ExecerContext)
-	_, err := conn.ExecContext(ctx, query, nil)
-	if err != nil {
+	if err := c.exec(ctx, query); err != nil {
 		log.Errorf("postgres xa branch prepare failed, xid %s, err %v", xid, err)
 		return err
 	}
@@ -144,8 +169,7 @@ func (c *PostgresXAConn) Commit(ctx context.Context, xid string, onePhase bool) 
 	log.Infof("postgres xa branch commit prepared, xid %s", xid)
 
 	query := "COMMIT PREPARED " + quotePostgresXID(xid)
-	conn, _ := c.Conn.(driver.ExecerContext)
-	_, err := conn.ExecContext(ctx, query, nil)
+	err := c.exec(ctx, query)
 	if err != nil {
 		log.Errorf("postgres xa branch commit prepared failed, xid %s, err %v", xid, err)
 	}
@@ -167,11 +191,20 @@ func (c *PostgresXAConn) Rollback(ctx context.Context, xid string) error {
 	log.Infof("postgres xa branch rollback prepared, xid %s", xid)
 
 	query := "ROLLBACK PREPARED " + quotePostgresXID(xid)
-	conn, _ := c.Conn.(driver.ExecerContext)
-	_, err := conn.ExecContext(ctx, query, nil)
+	err := c.exec(ctx, query)
 	if err != nil {
 		log.Errorf("postgres xa branch rollback prepared failed, xid %s, err %v", xid, err)
 	}
+	return err
+}
+
+func (c *PostgresXAConn) exec(ctx context.Context, query string) error {
+	conn, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return errors.New("postgres xa conn does not implement driver.ExecerContext")
+	}
+
+	_, err := conn.ExecContext(ctx, query, nil)
 	return err
 }
 
@@ -186,7 +219,11 @@ func (c *PostgresXAConn) Recover(ctx context.Context, flag int) ([]string, error
 		return nil, nil
 	}
 
-	conn := c.Conn.(driver.QueryerContext)
+	conn, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, errors.New("postgres xa conn does not implement driver.QueryerContext")
+	}
+
 	rows, err := conn.QueryContext(ctx, "SELECT gid FROM pg_prepared_xacts WHERE database = current_database()", nil)
 	if err != nil {
 		return nil, err
