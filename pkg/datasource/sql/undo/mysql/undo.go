@@ -51,6 +51,10 @@ func (m *undoLogManager) BatchDeleteUndoLog(xid []string, branchID []int64, conn
 	return m.Base.BatchDeleteUndoLog(xid, branchID, conn)
 }
 
+func (m *undoLogManager) BatchDeleteUndoLogContext(ctx context.Context, xid []string, branchID []int64, conn *sql.Conn) error {
+	return m.Base.BatchDeleteUndoLogContext(ctx, xid, branchID, conn)
+}
+
 // FlushUndoLog
 func (m *undoLogManager) FlushUndoLog(tranCtx *types.TransactionContext, conn driver.Conn) error {
 	return m.Base.FlushUndoLog(tranCtx, conn)
