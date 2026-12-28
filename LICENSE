@@ -210,6 +210,7 @@ BSD-style license notices:
   pkg/datasource/sql/util/convert.go
   pkg/datasource/sql/util/ctxutil.go
   pkg/datasource/sql/util/sql.go
+  pkg/util/convert/convert.go
 
 The included Go code is licensed under the following BSD-style license,
 reproduced from https://github.com/golang/go/blob/go1.20.14/LICENSE:
