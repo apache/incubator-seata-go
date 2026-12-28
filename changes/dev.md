@@ -40,6 +40,7 @@
   - [[#1198](https://github.com/apache/incubator-seata-go/issues/1198)] isolate each registry service client lifetime; separately retain the public GetInstance singleton and recreate it after Close for direct callers
   - route transactions to their IPv6 coordinator when the transaction ID and connection use different IPv6 address formats
   - [[#1197](https://github.com/apache/incubator-seata-go/pull/1197)] prevent XA rollback errors from panicking after branch cleanup, discard connections after failed rollback, and reset rollback state when a pooled connection starts a new branch
+  - Unblock pending fanout submissions when the worker pool closes, returning the cancellation error instead of waiting indefinitely for queue capacity.
   - [[#128](https://github.com/apache/incubator-seata-go/issues/128)] re-register cached RM resources after remoting sessions reconnect
   - [[#1203](https://github.com/apache/incubator-seata-go/issues/1203)] send TM and RM registration through the reconnected Getty session or gRPC channel in multi-TC clusters
   - [[#1156](https://github.com/apache/incubator-seata-go/issues/1156)] send RM branch failure responses to TC and align their message encoding with the Java wire format
