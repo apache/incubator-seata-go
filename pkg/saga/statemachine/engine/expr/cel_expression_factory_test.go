@@ -18,6 +18,8 @@
 package expr
 
 import (
+	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,4 +30,32 @@ func TestCelExpressionFactory(t *testing.T) {
 	expression := factory.CreateExpression("'Hello' + ' World!'")
 	value := expression.Value(nil)
 	assert.Equal(t, "Hello World!", value, "Expected 'Hello World!'")
+}
+
+func TestCelExpressionFactory_InvalidExpression(t *testing.T) {
+	// "a" is not declared, only "elContext" is.
+	for _, content := range []string{"a", "elContext.", ""} {
+		t.Run(content, func(t *testing.T) {
+			expression := NewCELExpressionFactory().CreateExpression(content)
+			assert.IsType(t, &ErrorExpression{}, expression)
+			assert.NotPanics(t, func() {
+				assert.Equal(t, content, expression.ExpressionString())
+				assert.Error(t, expression.Value(nil).(error))
+			})
+		})
+	}
+}
+
+func TestCelExpressionFactory_Concurrent(t *testing.T) {
+	factory := NewCELExpressionFactory()
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		content := strconv.Itoa(i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.Equal(t, content, factory.CreateExpression(content).ExpressionString())
+		}()
+	}
+	wg.Wait()
 }

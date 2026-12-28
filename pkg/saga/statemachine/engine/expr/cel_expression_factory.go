@@ -17,9 +17,11 @@
 
 package expr
 
-type CELExpressionFactory struct {
-	expr *CELExpression
-}
+import (
+	"fmt"
+)
+
+type CELExpressionFactory struct{}
 
 // This is used to make sure that CELExpressionFactory implements ExpressionFactory
 var _ ExpressionFactory = (*CELExpressionFactory)(nil)
@@ -29,8 +31,15 @@ func NewCELExpressionFactory() *CELExpressionFactory {
 	return &CELExpressionFactory{}
 }
 
-// CreateExpression creates a new instance of CELExpression
+// CreateExpression creates a new instance of CELExpression.
+// If the expression does not compile, it returns an ErrorExpression.
 func (f *CELExpressionFactory) CreateExpression(expression string) Expression {
-	f.expr, _ = NewCELExpression(expression)
-	return f.expr
+	celExpression, err := NewCELExpression(expression)
+	if err != nil {
+		return &ErrorExpression{
+			err:           fmt.Errorf("invalid CEL expression %q: %w", expression, err),
+			expressionStr: expression,
+		}
+	}
+	return celExpression
 }
