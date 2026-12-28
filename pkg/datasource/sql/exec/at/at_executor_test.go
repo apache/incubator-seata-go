@@ -621,21 +621,23 @@ func (m *mockResult) RowsAffected() (int64, error) {
 
 func TestNonATWritesKeepCrossDatabaseExecution(t *testing.T) {
 	Init()
-	for _, mode := range []types.TransactionMode{types.Local, types.XAMode} {
-		t.Run(fmt.Sprint(mode), func(t *testing.T) {
-			const query = "UPDATE db_b.account SET balance=1"
-			e, err := exec.BuildExecutor(types.DBTypeMySQL, mode, query)
-			require.NoError(t, err)
-			calls := 0
-			_, err = e.ExecWithNamedValue(context.Background(), &types.ExecContext{
-				DBType: types.DBTypeMySQL, DBName: "db_a", Query: query,
-				TxCtx: &types.TransactionContext{TransactionMode: mode},
-			}, func(context.Context, string, []driver.NamedValue) (types.ExecResult, error) {
-				calls++
-				return &mockExecResult{rowsAffected: 1}, nil
+	for _, dbType := range []types.DBType{types.DBTypeMySQL, types.DBTypeMARIADB} {
+		for _, mode := range []types.TransactionMode{types.Local, types.XAMode} {
+			t.Run(fmt.Sprint(dbType, "/", mode), func(t *testing.T) {
+				const query = "UPDATE db_b.account SET balance=1"
+				e, err := exec.BuildExecutor(dbType, mode, query)
+				require.NoError(t, err)
+				calls := 0
+				_, err = e.ExecWithNamedValue(context.Background(), &types.ExecContext{
+					DBType: dbType, DBName: "db_a", Query: query,
+					TxCtx: &types.TransactionContext{TransactionMode: mode},
+				}, func(context.Context, string, []driver.NamedValue) (types.ExecResult, error) {
+					calls++
+					return &mockExecResult{rowsAffected: 1}, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, calls)
 			})
-			require.NoError(t, err)
-			require.Equal(t, 1, calls)
-		})
+		}
 	}
 }

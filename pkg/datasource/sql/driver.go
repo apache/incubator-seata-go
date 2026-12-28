@@ -59,6 +59,8 @@ const (
 	SeataATPostgresDriver = "seata-at-postgres"
 	// SeataXAMySQLDriver MySQL driver for XA mode
 	SeataXAMySQLDriver = "seata-xa-mysql"
+	// SeataXAMariaDBDriver MariaDB driver for XA mode
+	SeataXAMariaDBDriver = "seata-xa-mariadb"
 	// SeataXAPostgresDriver PostgreSQL driver for XA mode
 	SeataXAPostgresDriver = "seata-xa-postgres"
 	// SeataXAOracleDriver Oracle driver for XA mode
@@ -75,6 +77,14 @@ type driverDescriptor struct {
 var (
 	mySQLDriverDescriptor = driverDescriptor{
 		dbType:      types.DBTypeMySQL,
+		target:      mysql.MySQLDriver{},
+		parseDBName: parseMySQLDBName,
+		newTableMetaCache: func(db *sql.DB, dbName string) datasource.TableMetaCache {
+			return mysql2.NewTableMetaInstance(db, &mysql.Config{DBName: dbName})
+		},
+	}
+	mariaDBDriverDescriptor = driverDescriptor{
+		dbType:      types.DBTypeMARIADB,
 		target:      mysql.MySQLDriver{},
 		parseDBName: parseMySQLDBName,
 		newTableMetaCache: func(db *sql.DB, dbName string) datasource.TableMetaCache {
@@ -111,6 +121,16 @@ func initDriver() {
 			branchType: branch.BranchTypeXA,
 			transType:  types.XAMode,
 			descriptor: mySQLDriverDescriptor,
+			target:     mysql.MySQLDriver{},
+			targetName: "mysql",
+		},
+	})
+
+	sql.Register(SeataXAMariaDBDriver, &seataXADriver{
+		seataDriver: &seataDriver{
+			branchType: branch.BranchTypeXA,
+			transType:  types.XAMode,
+			descriptor: mariaDBDriverDescriptor,
 			target:     mysql.MySQLDriver{},
 			targetName: "mysql",
 		},

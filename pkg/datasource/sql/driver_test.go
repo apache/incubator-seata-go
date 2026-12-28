@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/bluele/gcache"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,8 +34,10 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/xa"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
+	"seata.apache.org/seata-go/v2/pkg/tm"
 	"seata.apache.org/seata-go/v2/pkg/util/reflectx"
 )
 
@@ -319,9 +322,92 @@ func Test_seataXAOracleDriver_OpenConnector(t *testing.T) {
 	require.True(t, res.shouldBeHeld)
 }
 
+func TestSeataXAMariaDBDriverRegistered(t *testing.T) {
+	drivers := sql.Drivers()
+	require.Contains(t, drivers, SeataXAMariaDBDriver)
+	assert.NotContains(t, drivers, "seata-at-mariadb")
+
+	db, err := sql.Open(SeataXAMariaDBDriver, "user:pass@tcp(127.0.0.1:3306)missing_slash")
+	require.Nil(t, db)
+	require.ErrorContains(t, err, "invalid DSN")
+}
+
+func TestParseMariaDBDBName(t *testing.T) {
+	dbName, err := mariaDBDriverDescriptor.parseDBName("user:pass@tcp(127.0.0.1:3306)/seata_demo")
+	require.NoError(t, err)
+	assert.Equal(t, "seata_demo", dbName)
+}
+
+func TestSeataXAMariaDBConnectorAndResourceDBType(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	initMockResourceManager(branch.BranchTypeXA, ctrl)
+
+	mockConn := mock.NewMockTestDriverConn(ctrl)
+	mockConnector := mock.NewMockTestDriverConnector(ctrl)
+	mockRows := mock.NewMockTestDriverRows(ctrl)
+	mockConnector.EXPECT().Connect(gomock.Any()).Return(mockConn, nil).Times(2)
+	mockConn.EXPECT().QueryContext(gomock.Any(), "SELECT VERSION()", gomock.Any()).Return(mockRows, nil)
+	mockConn.EXPECT().ExecContext(gomock.Any(), "XA START 'mariadb-xid-0'", gomock.Any()).Return(driver.RowsAffected(0), nil)
+	mockConn.EXPECT().ExecContext(gomock.Any(), "XA END 'mariadb-xid-0'", gomock.Any()).Return(driver.RowsAffected(0), nil)
+	mockConn.EXPECT().ExecContext(gomock.Any(), "XA ROLLBACK 'mariadb-xid-0'", gomock.Any()).Return(driver.RowsAffected(0), nil)
+	mockConn.EXPECT().Close().Return(nil).Times(2)
+	mockRows.EXPECT().Next(gomock.Any()).DoAndReturn(func(dest []driver.Value) error {
+		dest[0] = "10.11.6-MariaDB"
+		return nil
+	})
+	mockRows.EXPECT().Close().Return(nil)
+
+	dsn := "user:pass@tcp(127.0.0.1:3306)/seata_demo"
+	db := sql.OpenDB(mockConnector)
+	t.Cleanup(func() { _ = db.Close() })
+
+	seataDriver := &seataDriver{
+		branchType: branch.BranchTypeXA,
+		transType:  types.XAMode,
+		descriptor: mariaDBDriverDescriptor,
+		targetName: "mysql",
+	}
+	connector, err := seataDriver.getOpenConnectorProxy(mockConnector, types.DBTypeMARIADB, db, dsn)
+	require.NoError(t, err)
+
+	seataXAConnector := &seataXAConnector{seataConnector: connector.(*seataConnector)}
+	assert.Equal(t, types.DBTypeMARIADB, seataXAConnector.dbType)
+	assert.Equal(t, "seata_demo", seataXAConnector.dbName)
+	assert.Equal(t, types.DBTypeMARIADB, seataXAConnector.res.GetDbType())
+	assert.Equal(t, "seata_demo", seataXAConnector.res.GetDBName())
+	assert.True(t, seataXAConnector.res.IsShouldBeHeld(), "MariaDB XA resources must retain the phase-one connection")
+
+	conn, err := seataXAConnector.Connect(context.Background())
+	require.NoError(t, err)
+	xaConn, ok := conn.(*XAConn)
+	require.True(t, ok)
+	assert.Equal(t, types.DBTypeMARIADB, xaConn.dbType)
+	assert.Equal(t, "seata_demo", xaConn.dbName)
+
+	previousBranchStatusCache := branchStatusCache
+	t.Cleanup(func() { branchStatusCache = previousBranchStatusCache })
+	branchStatusCache = gcache.New(1024).LRU().Build()
+	globalCtx := tm.InitSeataContext(context.Background())
+	tm.SetXID(globalCtx, "mariadb-xid")
+	xaTx, err := xaConn.BeginTx(globalCtx, driver.TxOptions{})
+	require.NoError(t, err)
+	assert.IsType(t, &xa.MariaDBXAConn{}, xaConn.xaResource)
+	assert.IsType(t, &xa.MariaDBXAErrorClassifier{}, xaConn.xaErrorClassifier)
+	keptConn, exists := seataXAConnector.res.Lookup("mariadb-xid-0")
+	require.True(t, exists)
+	assert.Same(t, xaConn, keptConn)
+
+	require.NoError(t, xaTx.Rollback())
+	_, exists = seataXAConnector.res.Lookup("mariadb-xid-0")
+	assert.False(t, exists, "rollback should release the MariaDB phase-one connection")
+	require.NoError(t, xaConn.Close())
+}
+
 func TestDriverDescriptorTableMetaCache(t *testing.T) {
 	assert.NotNil(t, mySQLDriverDescriptor.newTableMetaCache)
 	assert.NotNil(t, postgresDriverDescriptor.newTableMetaCache)
+	assert.NotNil(t, mariaDBDriverDescriptor.newTableMetaCache)
 	assert.Nil(t, oracleDriverDescriptor.newTableMetaCache)
 }
 
