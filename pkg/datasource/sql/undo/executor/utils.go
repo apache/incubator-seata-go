@@ -20,6 +20,7 @@ package executor
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
@@ -120,6 +121,10 @@ func rowListToMap(rows []types.RowImage, primaryKeyList []string, dbType types.D
 			if value == nil {
 				rowKey.WriteByte('n')
 				continue
+			}
+			if t, ok := value.(time.Time); ok {
+				// The same instant must give the same key whatever its location is.
+				value = t.UTC()
 			}
 			keyPart := fmt.Sprintf("%v", value)
 			fmt.Fprintf(&rowKey, "v%d:%s", len(keyPart), keyPart)

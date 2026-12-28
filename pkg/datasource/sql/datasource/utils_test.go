@@ -50,6 +50,18 @@ func TestDeepEqualNumericPrecision(t *testing.T) {
 	}
 }
 
+func TestDeepEqualTime(t *testing.T) {
+	utc := time.Date(2026, 7, 1, 2, 20, 30, 123456000, time.UTC)
+	shanghai := utc.In(time.FixedZone("CST", 8*60*60))
+
+	assert.True(t, DeepEqual(utc, shanghai))
+	assert.True(t, DeepEqual(&utc, shanghai))
+	assert.False(t, DeepEqual(utc, shanghai.Add(time.Microsecond)))
+	// same clock reading, different instant
+	assert.False(t, DeepEqual(utc, time.Date(2026, 7, 1, 2, 20, 30, 123456000, shanghai.Location())))
+	assert.False(t, DeepEqual(utc, utc.Format(time.RFC3339Nano)))
+}
+
 func TestGetScanSlice(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
