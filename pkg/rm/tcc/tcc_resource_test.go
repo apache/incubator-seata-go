@@ -61,6 +61,15 @@ func (*phaseTwoResultService) GetActionName() string {
 	return "phase-two-result-service"
 }
 
+func TestParseTCCResourceDefaultGroup(t *testing.T) {
+	service := &phaseTwoResultService{}
+	resource, err := ParseTCCResource(service)
+	require.NoError(t, err)
+	require.NotNil(t, resource)
+	assert.Equal(t, "DEFAULT", resource.GetResourceGroupId())
+	assert.Equal(t, service.GetActionName(), resource.GetResourceId())
+}
+
 func newPhaseTwoResultManager(t *testing.T, service *phaseTwoResultService) (*TCCResourceManager, rm.BranchResource) {
 	t.Helper()
 	resource, err := ParseTCCResource(service)

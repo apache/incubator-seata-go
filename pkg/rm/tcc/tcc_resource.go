@@ -53,7 +53,7 @@ func ParseTCCResource(v interface{}) (*TCCResource, error) {
 	}
 	return &TCCResource{
 		// todo read from config
-		ResourceGroupId: `default:"DEFAULT"`,
+		ResourceGroupId: "DEFAULT",
 		AppName:         "seata-go-mock-app-name",
 		TwoPhaseAction:  t,
 	}, nil
