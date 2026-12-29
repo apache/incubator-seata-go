@@ -224,10 +224,95 @@ func TestDBResource_ConnectionForXA_ReturnsHeldConnectionForRetry(t *testing.T) 
 	assert.Same(t, held, got)
 }
 
-func TestDBResource_InitMarksOracleAsHeld(t *testing.T) {
+func TestDBResource_InitDoesNotHoldOracleConnection(t *testing.T) {
 	resource, err := newResource(withDBType(types.DBTypeOracle))
 	require.NoError(t, err)
-	assert.True(t, resource.IsShouldBeHeld())
+	assert.False(t, resource.IsShouldBeHeld())
+}
+
+func TestXAResourceManager_OraclePhaseTwoUsesFreshConnection(t *testing.T) {
+	tests := []struct {
+		name          string
+		commit        bool
+		wantStatus    branch.BranchStatus
+		wantStatement string
+		xidSuffix     string
+		branchID      uint64
+	}{
+		{
+			name:          "branch commit opens and closes fresh oracle session",
+			commit:        true,
+			wantStatus:    branch.BranchStatusPhasetwoCommitted,
+			wantStatement: "DBMS_XA.XA_COMMIT(l_xid, FALSE)",
+			xidSuffix:     "commit",
+			branchID:      41,
+		},
+		{
+			name:          "branch rollback opens and closes fresh oracle session",
+			commit:        false,
+			wantStatus:    branch.BranchStatusPhasetwoRollbacked,
+			wantStatement: "DBMS_XA.XA_ROLLBACK(l_xid)",
+			xidSuffix:     "rollback",
+			branchID:      42,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withBranchStatusCache(t)
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			var executedQueries []string
+			mockConn := mock.NewMockTestDriverConn(ctrl)
+			mockConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+					executedQueries = append(executedQueries, query)
+					return driver.ResultNoRows, nil
+				},
+			).Times(1)
+			mockConn.EXPECT().Close().Return(nil).Times(1)
+
+			mockConnector := mock.NewMockTestDriverConnector(ctrl)
+			mockConnector.EXPECT().Connect(gomock.Any()).Return(mockConn, nil).Times(1)
+
+			dbResource, err := newResource(
+				withResourceID("oracle-phase2-"+tt.xidSuffix),
+				withDBType(types.DBTypeOracle),
+				withConnector(mockConnector),
+			)
+			require.NoError(t, err)
+			require.False(t, dbResource.IsShouldBeHeld())
+
+			xaID := XaIdBuild("oracle-fresh-phase2-"+tt.xidSuffix, tt.branchID)
+			wantOracleXID, err := xares.EncodeOracleXID(xaID.String())
+			require.NoError(t, err)
+
+			manager := &XAResourceManager{}
+			manager.resourceCache.Store(dbResource.resourceID, dbResource)
+			branchRes := rm.BranchResource{
+				ResourceId: dbResource.resourceID,
+				Xid:        xaID.GetGlobalXid(),
+				BranchId:   int64(xaID.GetBranchId()),
+			}
+
+			var status branch.BranchStatus
+			if tt.commit {
+				status, err = manager.BranchCommit(context.Background(), branchRes)
+			} else {
+				status, err = manager.BranchRollback(context.Background(), branchRes)
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, tt.wantStatus, status)
+			require.Len(t, executedQueries, 1)
+			assert.Contains(t, executedQueries[0], tt.wantStatement)
+			assert.Contains(t, executedQueries[0], "HEXTORAW('"+wantOracleXID.GtridHex()+"')")
+			assert.Contains(t, executedQueries[0], "HEXTORAW('"+wantOracleXID.BqualHex()+"')")
+			_, held := dbResource.Lookup(xaID.String())
+			assert.False(t, held)
+		})
+	}
 }
 
 func TestXAResourceManager_BranchCommit_UsesMappedXidAndReleasesHeldConnection(t *testing.T) {

@@ -142,6 +142,11 @@ func TestOracleXAConn_LifecycleUsesDBMSXA(t *testing.T) {
 		},
 	}
 
+	wantXID, err := EncodeOracleXID(oracleBranchXID)
+	require.NoError(t, err)
+	wantXIDExpr := "DBMS_XA_XID(" + strconv.Itoa(OracleXAFormatID) +
+		", HEXTORAW('" + wantXID.GtridHex() + "'), HEXTORAW('" + wantXID.BqualHex() + "'))"
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			conn := &recordingOracleXAConn{}
@@ -150,7 +155,7 @@ func TestOracleXAConn_LifecycleUsesDBMSXA(t *testing.T) {
 			require.NoError(t, tt.call(c))
 			require.Len(t, conn.execQueries, 1)
 			assert.Contains(t, conn.execQueries[0], tt.wantPart)
-			assert.Contains(t, conn.execQueries[0], "DBMS_XA_XID("+strconv.Itoa(oracleXAFormatID)+",")
+			assert.Contains(t, conn.execQueries[0], wantXIDExpr)
 			assert.Contains(t, conn.execQueries[0], "DBMS_XA."+tt.op+":ret=")
 		})
 	}
@@ -182,21 +187,49 @@ func TestOracleXAConn_FlagsAndValidation(t *testing.T) {
 	})
 
 	t.Run("xid part too long", func(t *testing.T) {
-		c := NewOracleXaConn(&recordingOracleXAConn{})
-		globalXid := strings.Repeat("g", oracleXAMaxXIDPartSize+1)
+		conn := &recordingOracleXAConn{}
+		c := NewOracleXaConn(conn)
+		globalXid := strings.Repeat("g", OracleXAMaxGlobalXIDLen+1)
 		err := c.Start(context.Background(), globalXid+"-1", TMNoFlags)
-		require.EqualError(t, err, "oracle xa gtrid exceeds 64 bytes")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "oracle xa global xid length 119 exceeds 118 bytes")
+		assert.Empty(t, conn.execQueries)
+	})
+
+	t.Run("full-form IPv6 xid succeeds through compact encoding", func(t *testing.T) {
+		conn := &recordingOracleXAConn{}
+		c := NewOracleXaConn(conn)
+		ipv6BranchXID := "2000:0000:0000:0000:0001:2345:6789:abcd:65535:9223372036854775807-9223372036854775806"
+		wantXID, err := EncodeOracleXID(ipv6BranchXID)
+		require.NoError(t, err)
+		wantExpr := "DBMS_XA_XID(" + strconv.Itoa(OracleXAFormatID) +
+			", HEXTORAW('" + wantXID.GtridHex() + "'), HEXTORAW('" + wantXID.BqualHex() + "'))"
+
+		require.NoError(t, c.Start(context.Background(), ipv6BranchXID, TMNoFlags))
+		require.NoError(t, c.End(context.Background(), ipv6BranchXID, TMSuccess))
+		require.NoError(t, c.XAPrepare(context.Background(), ipv6BranchXID))
+		require.NoError(t, c.Commit(context.Background(), ipv6BranchXID, false))
+
+		require.Len(t, conn.execQueries, 3)
+		for _, q := range conn.execQueries {
+			assert.Contains(t, q, wantExpr)
+		}
+		require.Len(t, conn.queryQueries, 1)
+		assert.Contains(t, conn.queryQueries[0], wantExpr)
 	})
 }
 
 func TestOracleXAConn_PrepareUsesReturnCode(t *testing.T) {
 	conn := &recordingOracleXAConn{}
 	c := NewOracleXaConn(conn)
+	wantXID, err := EncodeOracleXID(oracleBranchXID)
+	require.NoError(t, err)
 
 	require.NoError(t, c.XAPrepare(context.Background(), oracleBranchXID))
 	require.Len(t, conn.queryQueries, 1)
-	assert.Contains(t, conn.queryQueries[0], "SELECT DBMS_XA.XA_PREPARE(DBMS_XA_XID("+strconv.Itoa(oracleXAFormatID)+",")
-	assert.Contains(t, conn.queryQueries[0], "FROM DUAL")
+	assert.Contains(t, conn.queryQueries[0],
+		"SELECT DBMS_XA.XA_PREPARE(DBMS_XA_XID("+strconv.Itoa(OracleXAFormatID)+
+			", HEXTORAW('"+wantXID.GtridHex()+"'), HEXTORAW('"+wantXID.BqualHex()+"'))) FROM DUAL")
 }
 
 func TestOracleXAConn_PrepareReturnsReadOnlySentinel(t *testing.T) {

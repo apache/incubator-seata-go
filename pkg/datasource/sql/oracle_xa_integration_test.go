@@ -30,6 +30,8 @@ import (
 	"github.com/bluele/gcache"
 	"github.com/stretchr/testify/require"
 
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
+	"seata.apache.org/seata-go/v2/pkg/datasource/sql/xa"
 	"seata.apache.org/seata-go/v2/pkg/protocol/branch"
 	"seata.apache.org/seata-go/v2/pkg/rm"
 	"seata.apache.org/seata-go/v2/pkg/tm"
@@ -171,14 +173,28 @@ func TestOracleXAIntegration_SeataXAOracleFirstAndSecondPhase(t *testing.T) {
 		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 20 AND val = 'autocommit'").Scan(&count))
 	require.Equal(t, 1, count)
 
-	resourceAny, ok := manager.resources.Load(dsn)
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
 	require.True(t, ok)
 	resource := resourceAny.(*DBResource)
+	require.False(t, resource.IsShouldBeHeld())
+
 	xaID := XaIdBuild(globalXID, uint64(manager.lastID))
-	xaConn, err := resource.ConnectionForXA(ctx, xaID)
+	_, held := resource.Lookup(xaID.String())
+	require.False(t, held, "oracle prepared branch should not hold the phase-1 connection")
+
+	// Close the phase-1 pool completely to prove phase-2 commits on a fresh session.
+	require.NoError(t, db.Close())
+
+	xaManager := &XAResourceManager{}
+	xaManager.resourceCache.Store(resourceID, resource)
+	status, err := xaManager.BranchCommit(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
 	require.NoError(t, err)
-	require.NoError(t, xaConn.XaCommit(ctx, xaID))
-	require.NoError(t, xaConn.Close())
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
 
 	require.NoError(t, directDB.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10 AND val = 'prepared'").Scan(&count))
@@ -280,15 +296,16 @@ func TestOracleXAIntegration_SeataXAOracleReadOnlySkipsSecondPhaseCommit(t *test
 	require.NotEmpty(t, manager.reports)
 	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhaseoneDone), manager.reports[len(manager.reports)-1].Status)
 
-	resourceAny, ok := manager.resources.Load(dsn)
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
 	require.True(t, ok)
 	resource := resourceAny.(*DBResource)
 	xaID := XaIdBuild(globalXID, uint64(manager.lastID))
 
 	xaManager := &XAResourceManager{}
-	xaManager.resourceCache.Store(dsn, resource)
+	xaManager.resourceCache.Store(resourceID, resource)
 	status, err := xaManager.BranchCommit(ctx, rm.BranchResource{
-		ResourceId: dsn,
+		ResourceId: resourceID,
 		Xid:        xaID.GetGlobalXid(),
 		BranchId:   int64(xaID.GetBranchId()),
 	})
@@ -300,4 +317,287 @@ func TestOracleXAIntegration_SeataXAOracleReadOnlySkipsSecondPhaseCommit(t *test
 	require.NoError(t, directDB.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10 AND val = 'autocommit'").Scan(&value))
 	require.Equal(t, 1, value)
+}
+
+func TestOracleXAIntegration_PhaseTwoRollbackOnFreshConnectionAfterOriginClosed(t *testing.T) {
+	dsn := os.Getenv("ORACLE_XA_DSN")
+	if dsn == "" {
+		t.Skip("set ORACLE_XA_DSN to run Oracle XA integration test")
+	}
+
+	ctx := context.Background()
+	manager := &oracleXAIntegrationManager{}
+	setupOracleXAIntegrationState(t, manager)
+
+	directDB, err := sql.Open("oracle", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = directDB.Close()
+	})
+	require.NoError(t, directDB.PingContext(ctx))
+	tableName := fmt.Sprintf("SXAP2RB_%d", time.Now().UnixNano()%1_000_000_000)
+	t.Cleanup(func() {
+		_, _ = directDB.ExecContext(context.Background(), "DROP TABLE "+tableName+" PURGE")
+	})
+	_, err = directDB.ExecContext(ctx, "CREATE TABLE "+tableName+" (id NUMBER PRIMARY KEY, val VARCHAR2(32))")
+	require.NoError(t, err)
+
+	db, err := sql.Open(SeataXAOracleDriver, dsn)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	require.NoError(t, db.PingContext(ctx))
+
+	globalXID := fmt.Sprintf("oracle-p2rb-%d", time.Now().UnixNano()%1_000_000_000)
+	globalCtx := tm.InitSeataContext(context.Background())
+	tm.SetXID(globalCtx, globalXID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (10, 'to-rollback')")
+	require.NoError(t, err)
+	branchID := uint64(manager.lastID)
+
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
+	require.True(t, ok)
+	resource := resourceAny.(*DBResource)
+	xaID := XaIdBuild(globalXID, branchID)
+	_, held := resource.Lookup(xaID.String())
+	require.False(t, held)
+
+	// Destroy the phase-1 pool so phase-2 rollback must execute on a brand-new Oracle session.
+	require.NoError(t, db.Close())
+
+	xaManager := &XAResourceManager{}
+	xaManager.resourceCache.Store(resourceID, resource)
+	status, err := xaManager.BranchRollback(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID.GetGlobalXid(),
+		BranchId:   int64(xaID.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked), status)
+
+	var count int
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10").Scan(&count))
+	require.Equal(t, 0, count)
+
+	// Confirm the row lock from the prepared insert was released by inserting the same PK.
+	_, err = directDB.ExecContext(ctx, "INSERT INTO "+tableName+" (id, val) VALUES (10, 'reused-pk')")
+	require.NoError(t, err)
+}
+
+func TestOracleXAIntegration_MultipleBranchesInSameGlobalTxAndDictionaryTracing(t *testing.T) {
+	dsn := os.Getenv("ORACLE_XA_DSN")
+	if dsn == "" {
+		t.Skip("set ORACLE_XA_DSN to run Oracle XA integration test")
+	}
+
+	ctx := context.Background()
+	manager := &oracleXAIntegrationManager{}
+	setupOracleXAIntegrationState(t, manager)
+
+	directDB, err := sql.Open("oracle", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = directDB.Close()
+	})
+	require.NoError(t, directDB.PingContext(ctx))
+	tableName := fmt.Sprintf("SXAMULTI_%d", time.Now().UnixNano()%1_000_000_000)
+	t.Cleanup(func() {
+		_, _ = directDB.ExecContext(context.Background(), "DROP TABLE "+tableName+" PURGE")
+	})
+	_, err = directDB.ExecContext(ctx, "CREATE TABLE "+tableName+" (id NUMBER PRIMARY KEY, val VARCHAR2(32))")
+	require.NoError(t, err)
+
+	db, err := sql.Open(SeataXAOracleDriver, dsn)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	require.NoError(t, db.PingContext(ctx))
+
+	globalXID := fmt.Sprintf("127.0.0.1:8091:%d", time.Now().UnixNano()%1_000_000_000)
+	globalCtx := tm.InitSeataContext(context.Background())
+	tm.SetXID(globalCtx, globalXID)
+
+	// Two sequential autoCommit branches under the same global XID reuse the single pooled
+	// connection and must not fail with ORA-02079 (tight-coupling conflict).
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (10, 'branch-commit')")
+	require.NoError(t, err)
+	branch1ID := uint64(manager.lastID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (20, 'branch-rollback')")
+	require.NoError(t, err)
+	branch2ID := uint64(manager.lastID)
+	require.NotEqual(t, branch1ID, branch2ID)
+
+	xaID1 := XaIdBuild(globalXID, branch1ID)
+	xaID2 := XaIdBuild(globalXID, branch2ID)
+
+	// Verify both prepared branches are traceable in DBA_PENDING_TRANSACTIONS and decode losslessly.
+	for _, xaID := range []*XABranchXid{xaID1, xaID2} {
+		oracleXID, err := xa.EncodeOracleXID(xaID.String())
+		require.NoError(t, err)
+
+		var formatID int
+		var gtridHex, bqualHex string
+		err = directDB.QueryRowContext(ctx,
+			"SELECT FORMATID, RAWTOHEX(GLOBALID), RAWTOHEX(BRANCHID) FROM DBA_PENDING_TRANSACTIONS "+
+				"WHERE FORMATID = :1 AND GLOBALID = HEXTORAW(:2) AND BRANCHID = HEXTORAW(:3)",
+			oracleXID.FormatID, oracleXID.GtridHex(), oracleXID.BqualHex(),
+		).Scan(&formatID, &gtridHex, &bqualHex)
+		require.NoError(t, err)
+
+		decoded, err := xa.DecodeOracleXIDHex(formatID, gtridHex, bqualHex)
+		require.NoError(t, err)
+		require.Equal(t, xaID.String(), decoded.BranchXID())
+		require.Equal(t, xaID.GetGlobalXid(), decoded.GlobalXID())
+		require.Equal(t, xaID.GetBranchId(), decoded.BranchID())
+	}
+
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
+	require.True(t, ok)
+	resource := resourceAny.(*DBResource)
+
+	// Close the phase-1 pool before running independent phase-2 outcomes on fresh connections.
+	require.NoError(t, db.Close())
+
+	xaManager := &XAResourceManager{}
+	xaManager.resourceCache.Store(resourceID, resource)
+
+	status, err := xaManager.BranchCommit(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID1.GetGlobalXid(),
+		BranchId:   int64(xaID1.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
+
+	status, err = xaManager.BranchRollback(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID2.GetGlobalXid(),
+		BranchId:   int64(xaID2.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked), status)
+
+	var count1, count2 int
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10 AND val = 'branch-commit'").Scan(&count1))
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 20").Scan(&count2))
+	require.Equal(t, 1, count1)
+	require.Equal(t, 0, count2)
+}
+
+func TestOracleXAIntegration_FullFormIPv6XIDMultipleBranches(t *testing.T) {
+	dsn := os.Getenv("ORACLE_XA_DSN")
+	if dsn == "" {
+		t.Skip("set ORACLE_XA_DSN to run Oracle XA integration test")
+	}
+
+	ctx := context.Background()
+	manager := &oracleXAIntegrationManager{nextID: 8179390445094002689}
+	setupOracleXAIntegrationState(t, manager)
+
+	directDB, err := sql.Open("oracle", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = directDB.Close()
+	})
+	require.NoError(t, directDB.PingContext(ctx))
+	tableName := fmt.Sprintf("SXAIPV6_%d", time.Now().UnixNano()%1_000_000_000)
+	t.Cleanup(func() {
+		_, _ = directDB.ExecContext(context.Background(), "DROP TABLE "+tableName+" PURGE")
+	})
+	_, err = directDB.ExecContext(ctx, "CREATE TABLE "+tableName+" (id NUMBER PRIMARY KEY, val VARCHAR2(32))")
+	require.NoError(t, err)
+
+	db, err := sql.Open(SeataXAOracleDriver, dsn)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	require.NoError(t, db.PingContext(ctx))
+
+	// 65-byte full-form IPv6 global XID + 19-digit branch ID (85-byte branch XID -> compact layout).
+	globalXID := fmt.Sprintf("2000:0000:0000:0000:0001:2345:6789:abcd:65535:9223372036%09d",
+		time.Now().UnixNano()%1_000_000_000)
+	globalCtx := tm.InitSeataContext(context.Background())
+	tm.SetXID(globalCtx, globalXID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (10, 'ipv6-commit')")
+	require.NoError(t, err)
+	branch1ID := uint64(manager.lastID)
+
+	_, err = db.ExecContext(globalCtx, "INSERT INTO "+tableName+" (id, val) VALUES (20, 'ipv6-rollback')")
+	require.NoError(t, err)
+	branch2ID := uint64(manager.lastID)
+
+	xaID1 := XaIdBuild(globalXID, branch1ID)
+	xaID2 := XaIdBuild(globalXID, branch2ID)
+	require.Greater(t, len(xaID1.String()), xa.OracleXAMaxGtridLen)
+
+	for _, xaID := range []*XABranchXid{xaID1, xaID2} {
+		oracleXID, err := xa.EncodeOracleXID(xaID.String())
+		require.NoError(t, err)
+
+		var formatID int
+		var gtridHex, bqualHex string
+		err = directDB.QueryRowContext(ctx,
+			"SELECT FORMATID, RAWTOHEX(GLOBALID), RAWTOHEX(BRANCHID) FROM DBA_PENDING_TRANSACTIONS "+
+				"WHERE FORMATID = :1 AND GLOBALID = HEXTORAW(:2) AND BRANCHID = HEXTORAW(:3)",
+			oracleXID.FormatID, oracleXID.GtridHex(), oracleXID.BqualHex(),
+		).Scan(&formatID, &gtridHex, &bqualHex)
+		require.NoError(t, err)
+
+		decoded, err := xa.DecodeOracleXIDHex(formatID, gtridHex, bqualHex)
+		require.NoError(t, err)
+		require.Equal(t, xaID.String(), decoded.BranchXID())
+		require.Equal(t, xaID.GetGlobalXid(), decoded.GlobalXID())
+		require.Equal(t, xaID.GetBranchId(), decoded.BranchID())
+	}
+
+	resourceID := parseResourceID(dsn, types.DBTypeOracle)
+	resourceAny, ok := manager.resources.Load(resourceID)
+	require.True(t, ok)
+	resource := resourceAny.(*DBResource)
+
+	require.NoError(t, db.Close())
+
+	xaManager := &XAResourceManager{}
+	xaManager.resourceCache.Store(resourceID, resource)
+
+	status, err := xaManager.BranchCommit(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID1.GetGlobalXid(),
+		BranchId:   int64(xaID1.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoCommitted), status)
+
+	status, err = xaManager.BranchRollback(ctx, rm.BranchResource{
+		ResourceId: resourceID,
+		Xid:        xaID2.GetGlobalXid(),
+		BranchId:   int64(xaID2.GetBranchId()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, branch.BranchStatus(branch.BranchStatusPhasetwoRollbacked), status)
+
+	var count1, count2 int
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 10 AND val = 'ipv6-commit'").Scan(&count1))
+	require.NoError(t, directDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM "+tableName+" WHERE id = 20").Scan(&count2))
+	require.Equal(t, 1, count1)
+	require.Equal(t, 0, count2)
 }
