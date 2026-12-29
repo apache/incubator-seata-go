@@ -42,9 +42,16 @@ var (
 	onceStateMachineRepositoryImpl sync.Once
 )
 
+type lookupKind string
+
+const (
+	lookupByID   lookupKind = "id:"
+	lookupLatest lookupKind = "name:"
+)
+
 type StateMachineRepositoryImpl struct {
 	mutex                          sync.RWMutex
-	loads                          singleflight.Group
+	loads                          *singleflight.Group
 	stateMachineMapById            map[string]statelang.StateMachine
 	stateMachineMapByNameAndTenant map[string]statelang.StateMachine
 
@@ -85,23 +92,8 @@ func (s *StateMachineRepositoryImpl) GetDefaultTenantId() string {
 }
 
 func (s *StateMachineRepositoryImpl) GetStateMachineById(stateMachineId string) (statelang.StateMachine, error) {
-	return s.getOrLoad(s.stateMachineMapById, stateMachineId, "id:", func(langStore store.StateLangStore) (statelang.StateMachine, error) {
-		machine, err := langStore.GetStateMachineById(stateMachineId)
-		if err != nil || machine == nil {
-			return machine, err
-		}
-		if err := parseStoredMachine(machine); err != nil {
-			return machine, err
-		}
-
-		s.mutex.Lock()
-		defer s.mutex.Unlock()
-		if cached := s.stateMachineMapById[stateMachineId]; cached != nil {
-			return cached, nil
-		}
-		// An ID lookup can return a historical definition, even on a cold cache.
-		s.stateMachineMapById[stateMachineId] = machine
-		return machine, nil
+	return s.getOrLoad(lookupByID, stateMachineId, func(langStore store.StateLangStore) (statelang.StateMachine, error) {
+		return langStore.GetStateMachineById(stateMachineId)
 	})
 }
 
@@ -118,38 +110,26 @@ func (s *StateMachineRepositoryImpl) GetStateMachineByNameAndTenantId(stateMachi
 
 func (s *StateMachineRepositoryImpl) GetLastVersionStateMachine(stateMachineName string, tenantId string) (statelang.StateMachine, error) {
 	key := stateMachineName + "_" + tenantId
-	return s.getOrLoad(s.stateMachineMapByNameAndTenant, key, "name:", func(langStore store.StateLangStore) (statelang.StateMachine, error) {
-		machine, err := langStore.GetLastVersionStateMachine(stateMachineName, tenantId)
-		if err != nil || machine == nil {
-			return machine, err
-		}
-		if err := parseStoredMachine(machine); err != nil {
-			return machine, err
-		}
-
-		id := machine.ID()
-		s.mutex.Lock()
-		defer s.mutex.Unlock()
-		if cached := s.stateMachineMapByNameAndTenant[key]; cached != nil {
-			return cached, nil
-		}
-		s.stateMachineMapById[id] = machine
-		s.stateMachineMapByNameAndTenant[key] = machine
-		return machine, nil
+	return s.getOrLoad(lookupLatest, key, func(langStore store.StateLangStore) (statelang.StateMachine, error) {
+		return langStore.GetLastVersionStateMachine(stateMachineName, tenantId)
 	})
 }
 
-func (s *StateMachineRepositoryImpl) getOrLoad(index map[string]statelang.StateMachine, key, prefix string,
+func (s *StateMachineRepositoryImpl) getOrLoad(kind lookupKind, key string,
 	load func(store.StateLangStore) (statelang.StateMachine, error)) (statelang.StateMachine, error) {
 	s.mutex.RLock()
+	index := s.stateMachineMapById
+	if kind == lookupLatest {
+		index = s.stateMachineMapByNameAndTenant
+	}
 	machine := index[key]
-	langStore := s.stateLangStore
+	langStore, loads := s.stateLangStore, s.loads
 	s.mutex.RUnlock()
 	if machine != nil || langStore == nil {
 		return machine, nil
 	}
 
-	result, err, _ := s.loads.Do(prefix+key, func() (any, error) {
+	result, err, _ := loads.Do(string(kind)+key, func() (any, error) {
 		// A previous load may have finished between the first miss and Do.
 		s.mutex.RLock()
 		cached := index[key]
@@ -157,7 +137,30 @@ func (s *StateMachineRepositoryImpl) getOrLoad(index map[string]statelang.StateM
 		if cached != nil {
 			return cached, nil
 		}
-		return load(langStore)
+		stored, err := load(langStore)
+		if err != nil || stored == nil {
+			return stored, err
+		}
+		parsed, err := parseStoredMachine(stored)
+		if err != nil {
+			return stored, err
+		}
+
+		s.mutex.Lock()
+		defer s.mutex.Unlock()
+		// A previous store's in-flight read may finish after a store switch.
+		if s.loads != loads {
+			return parsed, nil
+		}
+		if cached := index[key]; cached != nil {
+			return cached, nil
+		}
+		index[key] = parsed
+		// Only a latest-version lookup can populate both indexes.
+		if kind == lookupLatest {
+			s.stateMachineMapById[parsed.ID()] = parsed
+		}
+		return parsed, nil
 	})
 	if result == nil {
 		return nil, err
@@ -165,16 +168,29 @@ func (s *StateMachineRepositoryImpl) getOrLoad(index map[string]statelang.StateM
 	return result.(statelang.StateMachine), err
 }
 
-func parseStoredMachine(machine statelang.StateMachine) error {
-	parsed, err := parser.NewJSONStateMachineParser().Parse(machine.Content())
+func parseStoredMachine(stored statelang.StateMachine) (statelang.StateMachine, error) {
+	content := stored.Content()
+	parsed, err := parser.NewJSONStateMachineParser().Parse(content)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	machine.SetStartState(parsed.StartState())
-	for key, state := range parsed.States() {
-		machine.States()[key] = state
-	}
-	return nil
+	// Stores may share a definition across lookups. Keep the parser's private
+	// state graph and copy the persisted metadata onto its root.
+	parsed.SetID(stored.ID())
+	parsed.SetName(stored.Name())
+	parsed.SetTenantId(stored.TenantId())
+	parsed.SetAppName(stored.AppName())
+	parsed.SetVersion(stored.Version())
+	parsed.SetType(stored.Type())
+	parsed.SetComment(stored.Comment())
+	parsed.SetStatus(stored.Status())
+	parsed.SetRecoverStrategy(stored.RecoverStrategy())
+	parsed.SetPersist(stored.IsPersist())
+	parsed.SetRetryPersistModeUpdate(stored.IsRetryPersistModeUpdate())
+	parsed.SetCompensatePersistModeUpdate(stored.IsCompensatePersistModeUpdate())
+	parsed.SetCreateTime(stored.CreateTime())
+	parsed.SetContent(content)
+	return parsed, nil
 }
 
 func (s *StateMachineRepositoryImpl) RegistryStateMachine(machine statelang.StateMachine) error {
@@ -253,6 +269,8 @@ func (s *StateMachineRepositoryImpl) SetStateLangStore(stateLangStore store.Stat
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.stateLangStore = stateLangStore
+	// Each store generation has its own flights. Existing cache hits remain valid.
+	s.loads = new(singleflight.Group)
 }
 
 func (s *StateMachineRepositoryImpl) SetSeqGenerator(seqGenerator sequence.SeqGenerator) {
