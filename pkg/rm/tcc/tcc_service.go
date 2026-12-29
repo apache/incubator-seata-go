@@ -147,9 +147,12 @@ func (t *TCCServiceProxy) registeBranch(ctx context.Context, params interface{})
 		tccContext.ActionContext[k] = v
 	}
 
-	applicationData, _ := json.Marshal(map[string]interface{}{
-		constant.ActionContext: actionContext,
+	applicationData, err := json.Marshal(map[string]interface{}{
+		constant.ActionContext: tccContext.ActionContext,
 	})
+	if err != nil {
+		return fmt.Errorf("marshal TCC branch action context: %w", err)
+	}
 	branchId, err := rm.GetRMRemotingInstance().BranchRegister(rm.BranchRegisterParam{
 		BranchType:      branch.BranchTypeTCC,
 		ResourceId:      t.GetActionName(),

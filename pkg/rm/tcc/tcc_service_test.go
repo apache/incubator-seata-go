@@ -68,14 +68,10 @@ func InitMock() {
 		prepare = func(_ *TCCServiceProxy, ctx context.Context, params interface{}) (interface{}, error) {
 			return nil, nil
 		}
-		branchRegister = func(_ *getty.GettyRMRemoting, param rm.BranchRegisterParam) (int64, error) {
-			return testBranchID, nil
-		}
 	)
 	log.Infof("run init mock")
 	gomonkey.ApplyMethod(reflect.TypeOf(testTccServiceProxy), "RegisterResource", registerResource)
 	gomonkey.ApplyMethod(reflect.TypeOf(testTccServiceProxy), "Prepare", prepare)
-	gomonkey.ApplyMethod(reflect.TypeOf(rm.GetRMRemotingInstance()), "BranchRegister", branchRegister)
 	testTccServiceProxy, _ = NewTCCServiceProxy(GetTestTwoPhaseService())
 }
 
@@ -297,12 +293,15 @@ func TestRegisteBranch(t *testing.T) {
 		Backup  *tm.BusinessActionContext
 		ID      int `tccParam:"orderId"`
 	}
-	existing := &tm.BusinessActionContext{}
+	existing := &tm.BusinessActionContext{
+		ActionContext: map[string]interface{}{"reservationId": "res-123", "orderId": 1},
+	}
 	tests := []struct {
-		name        string
-		param       interface{}
-		wantOrderID interface{}
-		wantContext *tm.BusinessActionContext
+		name             string
+		param            interface{}
+		wantOrderID      interface{}
+		wantContext      *tm.BusinessActionContext
+		wantMarshalError bool
 	}{
 		{name: "nil"},
 		{name: "typed nil", param: (*order)(nil)},
@@ -315,13 +314,37 @@ func TestRegisteBranch(t *testing.T) {
 			wantOrderID: 42,
 			wantContext: existing,
 		},
+		{
+			name: "unserializable backup context",
+			param: &order{Backup: &tm.BusinessActionContext{
+				ActionContext: map[string]interface{}{"invalid": make(chan int)},
+			}},
+			wantMarshalError: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var requests []rm.BranchRegisterParam
+			branchRegister := func(_ *getty.GettyRMRemoting, param rm.BranchRegisterParam) (int64, error) {
+				requests = append(requests, param)
+				return testBranchID, nil
+			}
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(rm.GetRMRemotingInstance()), "BranchRegister", branchRegister)
+			defer patches.Reset()
+
 			ctx := testdata2.GetTestContext()
 			// TestMain replaces Prepare, so exercise the branch registration path directly.
-			require.NoError(t, testTccServiceProxy.registeBranch(ctx, tt.param))
+			err := testTccServiceProxy.registeBranch(ctx, tt.param)
+			if tt.wantMarshalError {
+				var marshalErr *json.UnsupportedTypeError
+				assert.ErrorAs(t, err, &marshalErr)
+				assert.Empty(t, requests)
+				assert.Nil(t, tm.GetBusinessActionContext(ctx))
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, requests, 1)
 			bac := tm.GetBusinessActionContext(ctx)
 			require.NotNil(t, bac)
 			assert.Equal(t, testdata2.TestXid, bac.Xid)
@@ -331,6 +354,12 @@ func TestRegisteBranch(t *testing.T) {
 			assert.Equal(t, tt.wantOrderID, bac.ActionContext["orderId"])
 			if tt.wantContext != nil {
 				assert.Same(t, tt.wantContext, bac)
+				req := requests[0]
+				manager := &TCCResourceManager{}
+				restored, err := manager.getBusinessActionContext(req.Xid, testBranchID, req.ResourceId, []byte(req.ApplicationData))
+				require.NoError(t, err)
+				assert.Equal(t, "res-123", restored.ActionContext["reservationId"])
+				assert.EqualValues(t, tt.wantOrderID, restored.ActionContext["orderId"])
 			}
 		})
 	}
