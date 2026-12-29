@@ -79,10 +79,18 @@ go test -run '^TestSagaLoad$' -v -count=1 -timeout=1m ./benchmark/saga -args '-s
 | `-saga.scenario` | linear | `linear` or `rejection-with-release-callback` (also accepts `compensation` as an alias) |
 | `-saga.steps` | 5 | Linear chain length, 1–100. The rejection path is fixed. |
 | `-saga.concurrency` | 1 | Number of closed-loop workers, 1–256 |
-| `-saga.gomaxprocs` | runtime default | Positive scheduler parallelism, independent of worker count |
+| `-saga.gomaxprocs` | Current Go test setting | Override scheduler parallelism for timed load (1–2147483647), independent of worker count |
 | `-saga.warmup` | 10s | Warm-up launch window, 0 to disable |
 | `-saga.duration` | 30s | Positive measurement launch window |
 | `-saga.output` | empty | Optional JSON report path |
+
+Omit `-saga.gomaxprocs` to follow Go's `-cpu` setting for each run. The following
+command reports `GOMAXPROCS=1` and then `GOMAXPROCS=2` with four workers in both
+runs. Adding `'-saga.gomaxprocs=3'` after `-args` sets both runs to 3.
+
+```bash
+go test -run '^TestSagaLoad$' -v -count=1 '-cpu=1,2' ./benchmark/saga -args '-saga.load' '-saga.concurrency=4' '-saga.warmup=0' '-saga.duration=1s'
+```
 
 For a JSON report, append e.g. `'-saga.output=/absolute/path/saga-c4-r1.json'`.
 Use an existing directory on a filesystem supporting hard links and a fresh

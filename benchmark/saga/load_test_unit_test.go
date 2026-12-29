@@ -20,8 +20,12 @@ package sagabench
 import (
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -185,11 +189,52 @@ func TestConcurrentSaga(t *testing.T) {
 	}
 }
 
+func TestLoadGOMAXPROCS(t *testing.T) {
+	fs := flag.NewFlagSet("saga", flag.ContinueOnError)
+	override := registerGOMAXPROCS(fs)
+	previous := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	// Simulate -cpu=1,2 with a single flag registration for both runs.
+	for _, cpu := range []int{1, 2} {
+		runtime.GOMAXPROCS(cpu)
+		if got := loadGOMAXPROCS(t, *override); got != cpu {
+			t.Fatalf("GOMAXPROCS = %d, want current -cpu value %d", got, cpu)
+		}
+	}
+	t.Run("explicit override", func(t *testing.T) {
+		if err := fs.Parse([]string{"-saga.gomaxprocs=1"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := loadGOMAXPROCS(t, *override); got != 1 {
+			t.Fatalf("GOMAXPROCS = %d, want 1", got)
+		}
+	})
+	if got := runtime.GOMAXPROCS(0); got != 2 {
+		t.Fatalf("GOMAXPROCS after cleanup = %d, want 2", got)
+	}
+}
+
+func TestGOMAXPROCSFlagRange(t *testing.T) {
+	fs := flag.NewFlagSet("saga", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	override := registerGOMAXPROCS(fs)
+	for _, value := range []string{"-1", "0", "2147483648", "4294967297"} {
+		if err := fs.Parse([]string{"-saga.gomaxprocs=" + value}); err == nil {
+			t.Errorf("accepted -saga.gomaxprocs=%s", value)
+		}
+	}
+	// Check the upper bound without allocating runtime resources for it.
+	if err := fs.Parse([]string{"-saga.gomaxprocs=2147483647"}); err != nil || *override != math.MaxInt32 {
+		t.Fatalf("MaxInt32 parsed as %d, err = %v", *override, err)
+	}
+}
+
 func TestValidateLoadFlags(t *testing.T) {
-	workers, procs, steps := *concurrencyFlag, *gomaxprocsFlag, *stepsFlag
+	workers, steps := *concurrencyFlag, *stepsFlag
 	warmup, duration, output, scenario := *warmupFlag, *durationFlag, *outputFlag, *scenarioFlag
 	t.Cleanup(func() {
-		*concurrencyFlag, *gomaxprocsFlag, *stepsFlag = workers, procs, steps
+		*concurrencyFlag, *stepsFlag = workers, steps
 		*warmupFlag, *durationFlag, *outputFlag, *scenarioFlag = warmup, duration, output, scenario
 	})
 	dir := t.TempDir()
@@ -207,7 +252,6 @@ func TestValidateLoadFlags(t *testing.T) {
 		{"compensation alias", func() { *scenarioFlag = "compensation" }, ""},
 		{"zero workers", func() { *concurrencyFlag = 0 }, "saga.concurrency"},
 		{"too many workers", func() { *concurrencyFlag = 257 }, "saga.concurrency"},
-		{"invalid GOMAXPROCS", func() { *gomaxprocsFlag = 0 }, "saga.gomaxprocs"},
 		{"negative warmup", func() { *warmupFlag = -time.Second }, "warmup"},
 		{"zero duration", func() { *durationFlag = 0 }, "duration"},
 		{"zero steps", func() { *stepsFlag = 0 }, "saga.steps"},
@@ -217,7 +261,7 @@ func TestValidateLoadFlags(t *testing.T) {
 		{"missing directory", func() { *outputFlag = filepath.Join(dir, "missing", "out.json") }, "result directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			*concurrencyFlag, *gomaxprocsFlag, *stepsFlag = 1, 4, 1
+			*concurrencyFlag, *stepsFlag = 1, 1
 			*warmupFlag, *durationFlag, *outputFlag, *scenarioFlag = 0, time.Second, filepath.Join(dir, "out.json"), "linear"
 			tc.edit()
 			err := validateLoadFlags()

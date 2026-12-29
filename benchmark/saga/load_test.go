@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,7 @@ import (
 var (
 	loadFlag        = flag.Bool("saga.load", false, "Enable timed local Saga load")
 	concurrencyFlag = flag.Int("saga.concurrency", 1, "Number of state machine workers")
-	gomaxprocsFlag  = flag.Int("saga.gomaxprocs", runtime.GOMAXPROCS(0), "Go scheduler parallelism, independent of workers")
+	gomaxprocsFlag  = registerGOMAXPROCS(flag.CommandLine)
 	warmupFlag      = flag.Duration("saga.warmup", 10*time.Second, "Warm-up launch window")
 	durationFlag    = flag.Duration("saga.duration", 30*time.Second, "Measured launch window")
 	outputFlag      = flag.String("saga.output", "", "JSON result path")
@@ -44,12 +45,33 @@ var (
 	stepsFlag       = flag.Int("saga.steps", 5, "ServiceTask count for linear workloads")
 )
 
+// Zero means the flag was omitted. Go sets GOMAXPROCS separately for each
+// -cpu run, after package initialization.
+func registerGOMAXPROCS(fs *flag.FlagSet) *int {
+	var override int
+	fs.Func("saga.gomaxprocs", "Override the current -cpu setting for timed load", func(value string) error {
+		// The runtime stores GOMAXPROCS as an int32 even on 64-bit systems.
+		n, err := strconv.ParseInt(value, 0, 32)
+		if err != nil || n < 1 {
+			return fmt.Errorf("must be between 1 and %d", math.MaxInt32)
+		}
+		override = int(n)
+		return nil
+	})
+	return &override
+}
+
+func loadGOMAXPROCS(t *testing.T, override int) int {
+	if override > 0 {
+		previous := runtime.GOMAXPROCS(override)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	}
+	return runtime.GOMAXPROCS(0)
+}
+
 func validateLoadFlags() error {
 	if *concurrencyFlag < 1 || *concurrencyFlag > 256 {
 		return fmt.Errorf("saga.concurrency must be between 1 and 256")
-	}
-	if *gomaxprocsFlag < 1 {
-		return fmt.Errorf("saga.gomaxprocs must be positive")
 	}
 	if *scenarioFlag != "linear" && *scenarioFlag != rejectionScenario && *scenarioFlag != "compensation" {
 		return fmt.Errorf("saga.scenario must be linear or %s", rejectionScenario)
@@ -364,8 +386,7 @@ func TestSagaLoad(t *testing.T) {
 	if err := validateLoadFlags(); err != nil {
 		t.Fatal(err)
 	}
-	previous := runtime.GOMAXPROCS(*gomaxprocsFlag)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	procs := loadGOMAXPROCS(t, *gomaxprocsFlag)
 	scenario := *scenarioFlag
 	if scenario == "compensation" {
 		scenario = rejectionScenario
@@ -378,7 +399,7 @@ func TestSagaLoad(t *testing.T) {
 	}
 	result := loadReport{
 		SchemaVersion: 1, Scenario: scenario, Concurrency: *concurrencyFlag,
-		WorkerCount: len(workers), GOMAXPROCS: runtime.GOMAXPROCS(0),
+		WorkerCount: len(workers), GOMAXPROCS: procs,
 		PercentileMethod: "histogram upper bound; <=1.5625% relative bucket width; exact below 64ns",
 		Metadata:         collectMetadata(), Status: "failed",
 	}
