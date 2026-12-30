@@ -334,6 +334,17 @@ func parseResourceID(dsn string, dbType types.DBType) string {
 		if res := oracleResourceID(dsn); res != "" {
 			return strings.ReplaceAll(res, ",", "|")
 		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "oracle://invalid"
+		}
+		// Resource IDs are sent to the transaction coordinator. Remove credentials
+		// and connection options even when the DSN does not expose a parsed service.
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		return strings.ReplaceAll(u.String(), ",", "|")
 	}
 	i := strings.Index(dsn, "?")
 	res := dsn
@@ -354,6 +365,9 @@ func oracleResourceID(dsn string) string {
 		}
 		u.Path = "/" + dbName
 		u.RawQuery = ""
+		u.User = nil
+		u.ForceQuery = false
+		u.Fragment = ""
 		return u.String()
 	}
 	return ""

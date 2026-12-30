@@ -303,16 +303,24 @@ func Test_seataXADriver_OpenConnector(t *testing.T) {
 }
 
 func Test_seataXAOracleDriver_OpenConnector(t *testing.T) {
-	manager := &oracleXAIntegrationManager{}
+	ctrl := gomock.NewController(t)
+	manager := mock.NewMockDataSourceManager(ctrl)
+	manager.SetBranchType(branch.BranchTypeXA)
+	manager.EXPECT().BranchRegister(gomock.Any(), gomock.Any()).AnyTimes().Return(int64(0), nil)
+	var registered rm.Resource
+	manager.EXPECT().RegisterResource(gomock.Any()).DoAndReturn(func(resource rm.Resource) error {
+		registered = resource
+		return nil
+	}).Times(1)
 	registerResourceManagerForTest(t, manager)
 	dsn := "oracle://system:pass@localhost:1521/?SERVICE_NAME=FREEPDB1"
 	db, err := sql.Open(SeataXAOracleDriver, dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	resource, ok := manager.resources.Load(parseResourceID(dsn, types.DBTypeOracle))
-	require.True(t, ok)
-	res := resource.(*DBResource)
+	require.NotNil(t, registered)
+	res := registered.(*DBResource)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB1", res.GetResourceId())
 	t.Cleanup(func() { _ = res.db.Close() })
 	require.Equal(t, "FREEPDB1", res.dbName)
 	require.Nil(t, res.metaCache)
@@ -329,8 +337,8 @@ func TestParseResourceIDOracleIncludesServiceName(t *testing.T) {
 	serviceOne := parseResourceID("oracle://system:pass@localhost:1521/?service name=FREEPDB1", types.DBTypeOracle)
 	serviceTwo := parseResourceID("oracle://system:pass@localhost:1521/?SERVICE_NAME=FREEPDB2", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB1", serviceOne)
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB2", serviceTwo)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB1", serviceOne)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB2", serviceTwo)
 	assert.NotEqual(t, serviceOne, serviceTwo)
 }
 
@@ -338,8 +346,8 @@ func TestParseResourceIDOracleIncludesSID(t *testing.T) {
 	sidOne := parseResourceID("oracle://system:pass@localhost:1521/?SID=ORCL1", types.DBTypeOracle)
 	sidTwo := parseResourceID("oracle://system:pass@localhost:1521/?sid=ORCL2", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/ORCL1", sidOne)
-	assert.Equal(t, "oracle://system:pass@localhost:1521/ORCL2", sidTwo)
+	assert.Equal(t, "oracle://localhost:1521/ORCL1", sidOne)
+	assert.Equal(t, "oracle://localhost:1521/ORCL2", sidTwo)
 	assert.NotEqual(t, sidOne, sidTwo)
 }
 
@@ -347,31 +355,31 @@ func TestParseResourceIDOracleMatchesGoOraQueryPrecedence(t *testing.T) {
 	queryService := parseResourceID("oracle://system:pass@localhost:1521/PATHDB?SERVICE NAME=QUERYDB", types.DBTypeOracle)
 	sid := parseResourceID("oracle://system:pass@localhost:1521/PATHDB?SERVICE NAME=QUERYDB&SID=SIDDB", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/QUERYDB", queryService)
-	assert.Equal(t, "oracle://system:pass@localhost:1521/SIDDB", sid)
+	assert.Equal(t, "oracle://localhost:1521/QUERYDB", queryService)
+	assert.Equal(t, "oracle://localhost:1521/SIDDB", sid)
 }
 
 func TestParseResourceIDOracleIncludesConnStrServiceName(t *testing.T) {
 	serviceOne := parseResourceID("oracle://system:pass@localhost:1521/?connStr=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))", types.DBTypeOracle)
 	serviceTwo := parseResourceID("oracle://system:pass@localhost:1521/?connStr=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=FREEPDB2)))", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB1", serviceOne)
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB2", serviceTwo)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB1", serviceOne)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB2", serviceTwo)
 	assert.NotEqual(t, serviceOne, serviceTwo)
 }
 
 func TestParseResourceIDOracleIncludesConnStrJDBCServiceName(t *testing.T) {
 	resourceID := parseResourceID("oracle://system:pass@localhost:1521/?connStr=jdbc:oracle:thin:@//localhost:1521/FREEPDB1", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB1", resourceID)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB1", resourceID)
 }
 
 func TestParseResourceIDOracleIncludesServerQueryIdentity(t *testing.T) {
 	serverOne := parseResourceID("oracle://system:pass@placeholder:1521/?SERVER=db1:1521&SERVICE%20NAME=XE", types.DBTypeOracle)
 	serverTwo := parseResourceID("oracle://system:pass@placeholder:1521/?SERVER=db2:1521&SERVICE%20NAME=XE", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@db1:1521/XE", serverOne)
-	assert.Equal(t, "oracle://system:pass@db2:1521/XE", serverTwo)
+	assert.Equal(t, "oracle://db1:1521/XE", serverOne)
+	assert.Equal(t, "oracle://db2:1521/XE", serverTwo)
 	assert.NotEqual(t, serverOne, serverTwo)
 }
 
@@ -379,15 +387,15 @@ func TestParseResourceIDOracleIncludesConnStrServerIdentity(t *testing.T) {
 	serverOne := parseResourceID("oracle://system:pass@placeholder:1521/?connStr=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db1)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=XE)))", types.DBTypeOracle)
 	serverTwo := parseResourceID("oracle://system:pass@placeholder:1521/?connStr=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db2)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=XE)))", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@db1:1521/XE", serverOne)
-	assert.Equal(t, "oracle://system:pass@db2:1521/XE", serverTwo)
+	assert.Equal(t, "oracle://db1:1521/XE", serverOne)
+	assert.Equal(t, "oracle://db2:1521/XE", serverTwo)
 	assert.NotEqual(t, serverOne, serverTwo)
 }
 
 func TestParseResourceIDOracleStripsNonIdentityQuery(t *testing.T) {
 	resourceID := parseResourceID("oracle://system:pass@localhost:1521/FREEPDB1?TRACE FILE=trace.log", types.DBTypeOracle)
 
-	assert.Equal(t, "oracle://system:pass@localhost:1521/FREEPDB1", resourceID)
+	assert.Equal(t, "oracle://localhost:1521/FREEPDB1", resourceID)
 }
 
 func TestParseOracleDBNameUsesQueryIdentity(t *testing.T) {
