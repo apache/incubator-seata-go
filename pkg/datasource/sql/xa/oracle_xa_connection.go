@@ -37,10 +37,20 @@ import (
 )
 
 const (
+	// oracleXAFormatID identifies the legacy mapping: GTRID stores the Seata
+	// global XID and BQUAL stores the decimal branch qualifier.
 	oracleXAFormatID = 0x53474F
-	oracleXAERNOTA   = -4
-	oracleXAOK       = 0
-	oracleXAReadOnly = 3
+	// oracleXAExtendedFormatID identifies the reversible long-XID mapping,
+	// which stores the complete Seata XID across GTRID and BQUAL.
+	oracleXAExtendedFormatID = 0x53474F01
+	oracleXAERNOTA           = -4
+	oracleXAOK               = 0
+	oracleXAReadOnly         = 3
+)
+
+const (
+	oracleXIDFieldMaxBytes = 64
+	oracleXIDMaxBytes      = 2 * oracleXIDFieldMaxBytes
 )
 
 const (
@@ -94,7 +104,7 @@ const (
 	END;`
 	oracleXARecoverSQL = `SELECT FORMATID, GLOBALID, BRANCHID
 	FROM DBA_PENDING_TRANSACTIONS
-	WHERE FORMATID = :format_id`
+	WHERE FORMATID IN (:legacy_format_id, :extended_format_id)`
 )
 
 func init() {
@@ -193,28 +203,12 @@ func (c *OracleXAConn) XAPrepare(ctx context.Context, xid string) error {
 
 func (c *OracleXAConn) Commit(ctx context.Context, xid string, onePhase bool) error {
 	log.Infof("xa branch commit (oracle), xid %s, one phase %t", xid, onePhase)
-	err := c.callXA(ctx, "commit", xid, 0, onePhase)
-	if !onePhase && isOracleMissingBranch(err) {
-		// A two-phase retry after a committed or XA_RDONLY branch has no work left.
-		err = nil
-	}
-	if err != nil {
-		return err
-	}
-	return nil
+	return c.callXA(ctx, "commit", xid, 0, onePhase)
 }
 
 func (c *OracleXAConn) Rollback(ctx context.Context, xid string) error {
 	log.Infof("xa branch rollback (oracle), xid %s", xid)
-	err := c.callXA(ctx, "rollback", xid, 0, false)
-	if isOracleMissingBranch(err) {
-		// The branch is already absent, which is the required state after rollback.
-		err = nil
-	}
-	if err != nil {
-		return err
-	}
-	return nil
+	return c.callXA(ctx, "rollback", xid, 0, false)
 }
 
 func (c *OracleXAConn) Recover(ctx context.Context, flag int) ([]string, error) {
@@ -228,8 +222,12 @@ func (c *OracleXAConn) Recover(ctx context.Context, flag int) ([]string, error) 
 
 	rows, err := util.CtxDriverQueryWithPrepareFallback(ctx, c.Conn, oracleXARecoverSQL, []driver.NamedValue{{
 		Ordinal: 1,
-		Name:    "format_id",
+		Name:    "legacy_format_id",
 		Value:   int64(oracleXAFormatID),
+	}, {
+		Ordinal: 2,
+		Name:    "extended_format_id",
+		Value:   int64(oracleXAExtendedFormatID),
 	}})
 	if err != nil {
 		return nil, fmt.Errorf("oracle xa recover query DBA_PENDING_TRANSACTIONS: %w", err)
@@ -258,7 +256,7 @@ func scanOraclePendingTransactions(rows driver.Rows) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read Oracle pending transaction format ID: %w", err)
 		}
-		if formatID != oracleXAFormatID {
+		if formatID != oracleXAFormatID && formatID != oracleXAExtendedFormatID {
 			continue
 		}
 		globalID, err := oracleRaw(dest[1])
@@ -364,26 +362,12 @@ func (c *OracleXAConn) callXA(ctx context.Context, operation, xid string, flags 
 	return nil
 }
 
-func isOracleMissingBranch(err error) bool {
-	var xaErr *OracleXAError
-	if !errors.As(err, &xaErr) {
-		return false
-	}
-	if xaErr.Code == oracleXAERNOTA {
-		return true
-	}
-	var oracleErr *network.OracleError
-	return errors.As(xaErr.Cause, &oracleErr) && oracleErr.ErrCode == 24756
-}
-
 func boolToInt(value bool) int {
 	if value {
 		return 1
 	}
 	return 0
 }
-
-const oracleXIDFieldMaxBytes = 64
 
 // oracleXID is the validated mapping between Seata's string XID and the Oracle
 // DBMS_XA_XID fields. Hex strings are used only as bind values for HEXTORAW.
@@ -396,57 +380,102 @@ type oracleXID struct {
 }
 
 func parseOracleXID(xid string) (*oracleXID, error) {
+	globalID, branchQualifier, err := parseSeataXIDParts(xid)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(globalID) <= oracleXIDFieldMaxBytes && len(branchQualifier) <= oracleXIDFieldMaxBytes {
+		return &oracleXID{
+			FormatID:    oracleXAFormatID,
+			GlobalID:    globalID,
+			BranchID:    branchQualifier,
+			GlobalIDHex: hex.EncodeToString(globalID),
+			BranchIDHex: hex.EncodeToString(branchQualifier),
+		}, nil
+	}
+
+	// The extended layout is selected only when the global transaction ID no
+	// longer fits in Oracle's GTRID field. The format ID makes the layout
+	// unambiguous when recovering branches created by older versions.
+	xidBytes := []byte(xid)
+	if len(globalID) <= oracleXIDFieldMaxBytes {
+		return nil, fmt.Errorf("Oracle XID branch qualifier length %d exceeds %d bytes", len(branchQualifier), oracleXIDFieldMaxBytes)
+	}
+	if len(xidBytes) > oracleXIDMaxBytes {
+		return nil, fmt.Errorf("Oracle encoded XID length %d exceeds %d bytes", len(xidBytes), oracleXIDMaxBytes)
+	}
+	gtrid := append([]byte(nil), xidBytes[:oracleXIDFieldMaxBytes]...)
+	bqual := append([]byte(nil), xidBytes[oracleXIDFieldMaxBytes:]...)
+	return &oracleXID{
+		FormatID:    oracleXAExtendedFormatID,
+		GlobalID:    gtrid,
+		BranchID:    bqual,
+		GlobalIDHex: hex.EncodeToString(gtrid),
+		BranchIDHex: hex.EncodeToString(bqual),
+	}, nil
+}
+
+func parseSeataXIDParts(xid string) ([]byte, []byte, error) {
 	if xid == "" {
-		return nil, fmt.Errorf("empty XID")
+		return nil, nil, fmt.Errorf("empty XID")
 	}
 	separator := strings.LastIndexByte(xid, '-')
 	if separator <= 0 || separator == len(xid)-1 {
-		return nil, fmt.Errorf("XID %q must end with -<positive branch ID>", xid)
+		return nil, nil, fmt.Errorf("XID %q must end with -<positive branch ID>", xid)
 	}
 
 	globalID := []byte(xid[:separator])
 	branchQualifier := []byte(xid[separator:])
-	if len(globalID) == 0 || len(globalID) > oracleXIDFieldMaxBytes {
-		return nil, fmt.Errorf("Oracle global transaction ID length %d is outside 1..%d bytes", len(globalID), oracleXIDFieldMaxBytes)
-	}
-	if len(branchQualifier) > oracleXIDFieldMaxBytes {
-		return nil, fmt.Errorf("Oracle branch qualifier length %d exceeds %d bytes", len(branchQualifier), oracleXIDFieldMaxBytes)
-	}
 	branchID, err := parseOracleBranchQualifier(branchQualifier)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if strconv.FormatUint(branchID, 10) != string(branchQualifier[1:]) {
-		return nil, fmt.Errorf("non-canonical Oracle branch qualifier %q", branchQualifier)
+		return nil, nil, fmt.Errorf("non-canonical Oracle branch qualifier %q", branchQualifier)
 	}
-
-	return &oracleXID{
-		FormatID:    oracleXAFormatID,
-		GlobalID:    globalID,
-		BranchID:    branchQualifier,
-		GlobalIDHex: hex.EncodeToString(globalID),
-		BranchIDHex: hex.EncodeToString(branchQualifier),
-	}, nil
+	return globalID, branchQualifier, nil
 }
 
 func decodeOracleXID(formatID int64, globalID, branchQualifier []byte) (string, error) {
-	if formatID != oracleXAFormatID {
+	switch formatID {
+	case oracleXAFormatID:
+		if len(globalID) == 0 || len(globalID) > oracleXIDFieldMaxBytes {
+			return "", fmt.Errorf("Oracle global transaction ID length %d is outside 1..%d bytes", len(globalID), oracleXIDFieldMaxBytes)
+		}
+		if len(branchQualifier) == 0 || len(branchQualifier) > oracleXIDFieldMaxBytes {
+			return "", fmt.Errorf("Oracle branch qualifier length %d is outside 1..%d bytes", len(branchQualifier), oracleXIDFieldMaxBytes)
+		}
+		parsedGlobalID, parsedBranchQualifier, err := parseSeataXIDParts(string(globalID) + string(branchQualifier))
+		if err != nil {
+			return "", err
+		}
+		if string(parsedGlobalID) != string(globalID) || string(parsedBranchQualifier) != string(branchQualifier) {
+			return "", fmt.Errorf("invalid legacy Oracle XID layout")
+		}
+		return string(globalID) + string(branchQualifier), nil
+	case oracleXAExtendedFormatID:
+		if len(globalID) != oracleXIDFieldMaxBytes {
+			return "", fmt.Errorf("extended Oracle GTRID length %d must be %d bytes", len(globalID), oracleXIDFieldMaxBytes)
+		}
+		if len(branchQualifier) == 0 || len(branchQualifier) > oracleXIDFieldMaxBytes {
+			return "", fmt.Errorf("extended Oracle BQUAL length %d is outside 1..%d bytes", len(branchQualifier), oracleXIDFieldMaxBytes)
+		}
+		if len(globalID)+len(branchQualifier) > oracleXIDMaxBytes {
+			return "", fmt.Errorf("extended Oracle XID length %d exceeds %d bytes", len(globalID)+len(branchQualifier), oracleXIDMaxBytes)
+		}
+		xid := string(globalID) + string(branchQualifier)
+		parsedGlobalID, _, err := parseSeataXIDParts(xid)
+		if err != nil {
+			return "", err
+		}
+		if len(parsedGlobalID) <= oracleXIDFieldMaxBytes {
+			return "", fmt.Errorf("extended Oracle XID global transaction ID length %d does not exceed %d bytes", len(parsedGlobalID), oracleXIDFieldMaxBytes)
+		}
+		return xid, nil
+	default:
 		return "", fmt.Errorf("unsupported Oracle XA format ID %d", formatID)
 	}
-	if len(globalID) == 0 || len(globalID) > oracleXIDFieldMaxBytes {
-		return "", fmt.Errorf("Oracle global transaction ID length %d is outside 1..%d bytes", len(globalID), oracleXIDFieldMaxBytes)
-	}
-	if len(branchQualifier) == 0 || len(branchQualifier) > oracleXIDFieldMaxBytes {
-		return "", fmt.Errorf("Oracle branch qualifier length %d is outside 1..%d bytes", len(branchQualifier), oracleXIDFieldMaxBytes)
-	}
-	branchID, err := parseOracleBranchQualifier(branchQualifier)
-	if err != nil {
-		return "", err
-	}
-	if strconv.FormatUint(branchID, 10) != string(branchQualifier[1:]) {
-		return "", fmt.Errorf("non-canonical Oracle branch qualifier %q", branchQualifier)
-	}
-	return string(globalID) + string(branchQualifier), nil
 }
 
 func parseOracleBranchQualifier(branchQualifier []byte) (uint64, error) {
