@@ -294,6 +294,7 @@ func initXAConnTestDB(t *testing.T, ctrl *gomock.Controller) *sql.DB {
 }
 
 func initXAConnTestResource(t *testing.T) (*gomock.Controller, *sql.DB, *mockSQLInterceptor, *mockTxHook) {
+	setXATestTimeout(t)
 	ctrl := gomock.NewController(t)
 
 	mockMgr := initMockResourceManager(branch.BranchTypeXA, ctrl)
@@ -313,6 +314,7 @@ func initXAConnTestResource(t *testing.T) (*gomock.Controller, *sql.DB, *mockSQL
 
 func newMockXAConn(t *testing.T, ctrl *gomock.Controller, branchID int64) (*XAConn, *mock.MockDataSourceManager) {
 	t.Helper()
+	setXATestTimeout(t)
 
 	mockMgr := mock.NewMockDataSourceManager(ctrl)
 	mockMgr.SetBranchType(branch.BranchTypeXA)
@@ -341,6 +343,7 @@ func initXAConnTestResourceWithBranchReport(
 	branchID int64,
 	reportErr error,
 ) (*gomock.Controller, *sql.DB, *int32) {
+	setXATestTimeout(t)
 	ctrl := gomock.NewController(t)
 
 	var phaseoneDoneReportCnt int32
@@ -1966,4 +1969,196 @@ func TestXATx_Rollback_DrivesXAEndAndRollback(t *testing.T) {
 	assert.Contains(t, strings.Join(queries, "\n"), "XA START")
 	assert.Contains(t, strings.Join(queries, "\n"), "XA END")
 	assert.Contains(t, strings.Join(queries, "\n"), "XA ROLLBACK")
+}
+
+type xaConnContractResource struct {
+	endFlags    []int
+	endErr      error
+	prepareErr  error
+	rollbackErr error
+	rollbackCnt int
+}
+
+func (r *xaConnContractResource) Commit(context.Context, string, bool) error { return nil }
+func (r *xaConnContractResource) End(_ context.Context, _ string, flags int) error {
+	r.endFlags = append(r.endFlags, flags)
+	return r.endErr
+}
+func (r *xaConnContractResource) Forget(context.Context, string) error         { return nil }
+func (r *xaConnContractResource) GetTransactionTimeout() time.Duration         { return 0 }
+func (r *xaConnContractResource) IsSameRM(context.Context, xa.XAResource) bool { return false }
+func (r *xaConnContractResource) XAPrepare(context.Context, string) error {
+	return r.prepareErr
+}
+func (r *xaConnContractResource) Recover(context.Context, int) ([]string, error) {
+	return nil, nil
+}
+func (r *xaConnContractResource) Rollback(context.Context, string) error {
+	r.rollbackCnt++
+	return r.rollbackErr
+}
+func (r *xaConnContractResource) SetTransactionTimeout(time.Duration) bool { return false }
+func (r *xaConnContractResource) Start(context.Context, string, int) error { return nil }
+
+func newXAConnForPrepareContractTest(t *testing.T, xaResource *xaConnContractResource, shouldBeHeld bool) (*XAConn, *DBResource) {
+	t.Helper()
+	setXATestTimeout(t)
+	branchStatusCache = gcache.New(16).LRU().Expiration(time.Minute).Build()
+
+	resource := &DBResource{
+		resourceID:   "test-resource",
+		dbType:       types.DBTypeMySQL,
+		shouldBeHeld: shouldBeHeld,
+	}
+	conn := &XAConn{
+		Conn: &Conn{
+			res:        resource,
+			txCtx:      types.NewTxCtx(),
+			autoCommit: false,
+			dbType:     types.DBTypeMySQL,
+		},
+		xaResource:  xaResource,
+		xaBranchXid: XaIdBuild("global-xid", 123),
+		xaActive:    true,
+		isConnKept:  shouldBeHeld,
+	}
+	conn.txCtx.XID = "global-xid"
+	conn.branchRegisterTime = time.Now()
+	if shouldBeHeld {
+		assert.NoError(t, resource.Hold(conn.xaBranchXid.String(), conn))
+	}
+	return conn, resource
+}
+
+func setXATestTimeout(t *testing.T) {
+	t.Helper()
+	prevTimeout := xaConnTimeout
+	xaConnTimeout = time.Minute
+	t.Cleanup(func() { xaConnTimeout = prevTimeout })
+}
+
+func TestXAConn_Commit_ReadOnlyPrepareCompletesBranch(t *testing.T) {
+	xaResource := &xaConnContractResource{prepareErr: errors.Join(xa.ErrXAReadOnly, errors.New("read only"))}
+	conn, resource := newXAConnForPrepareContractTest(t, xaResource, true)
+	branchXid := conn.xaBranchXid.String()
+
+	err := conn.Commit(context.Background())
+
+	assert.NoError(t, err, "a wrapped read-only prepare result completes phase one successfully")
+	assert.Equal(t, []int{xa.TMSuccess}, xaResource.endFlags)
+	assert.Zero(t, xaResource.rollbackCnt, "read-only branches must not be rolled back")
+	_, kept := resource.Lookup(branchXid)
+	assert.False(t, kept, "the keeper entry must be released for an already completed branch")
+	assert.False(t, conn.isConnKept)
+	assert.False(t, conn.xaActive)
+	assert.Nil(t, conn.xaBranchXid)
+}
+
+func TestXAConn_Commit_PrepareFailurePreservesError(t *testing.T) {
+	prepareErr := errors.New("XA PREPARE failed")
+	xaResource := &xaConnContractResource{prepareErr: prepareErr}
+	conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+
+	err := conn.Commit(context.Background())
+
+	assert.ErrorIs(t, err, prepareErr, "successful cleanup must not swallow the original prepare error")
+	assert.Equal(t, 1, xaResource.rollbackCnt, "a failed prepare must trigger cleanup rollback")
+	assert.False(t, conn.xaActive)
+	assert.Nil(t, conn.xaBranchXid)
+}
+
+func TestXAConn_Commit_PrepareAndCleanupFailuresAreBothReturned(t *testing.T) {
+	prepareErr := errors.New("XA PREPARE failed")
+	rollbackErr := errors.New("XA ROLLBACK failed")
+	xaResource := &xaConnContractResource{prepareErr: prepareErr, rollbackErr: rollbackErr}
+	conn, resource := newXAConnForPrepareContractTest(t, xaResource, true)
+	branchXid := conn.xaBranchXid.String()
+
+	err := conn.Commit(context.Background())
+
+	assert.ErrorIs(t, err, prepareErr)
+	assert.ErrorIs(t, err, rollbackErr)
+	assert.Equal(t, 1, xaResource.rollbackCnt)
+	_, kept := resource.Lookup(branchXid)
+	assert.False(t, kept, "cleanup must release a held connection even when rollback fails")
+	assert.False(t, conn.isConnKept)
+	assert.False(t, conn.xaActive)
+	assert.Nil(t, conn.xaBranchXid)
+}
+
+func TestXAConn_CommitPreservesEndAndCleanupErrors(t *testing.T) {
+	t.Run("end error with successful cleanup", func(t *testing.T) {
+		endErr := errors.New("DM XA_END failed")
+		xaResource := &xaConnContractResource{endErr: endErr}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+
+		err := conn.Commit(context.Background())
+
+		assert.ErrorIs(t, err, endErr)
+		assert.Equal(t, 1, xaResource.rollbackCnt, "failed End must attempt cleanup rollback")
+	})
+
+	t.Run("end error with cleanup failure", func(t *testing.T) {
+		endErr := errors.New("DM XA_END failed")
+		rollbackErr := errors.New("DM XA_ROLLBACK failed")
+		xaResource := &xaConnContractResource{endErr: endErr, rollbackErr: rollbackErr}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+
+		err := conn.Commit(context.Background())
+
+		assert.ErrorIs(t, err, endErr)
+		assert.ErrorIs(t, err, rollbackErr)
+	})
+}
+
+func TestXAConn_CommitTimeoutRollsBackOnceAndPreservesCleanupError(t *testing.T) {
+	t.Run("successful timeout cleanup", func(t *testing.T) {
+		xaResource := &xaConnContractResource{}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+		conn.branchRegisterTime = time.Now().Add(-2 * time.Minute)
+
+		err := conn.Commit(context.Background())
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "timeout")
+		assert.Equal(t, 1, xaResource.rollbackCnt, "the timeout path must issue exactly one rollback")
+	})
+
+	t.Run("rollback cleanup error", func(t *testing.T) {
+		rollbackErr := errors.New("DM XA_ROLLBACK failed")
+		xaResource := &xaConnContractResource{rollbackErr: rollbackErr}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+		conn.branchRegisterTime = time.Now().Add(-2 * time.Minute)
+
+		err := conn.Commit(context.Background())
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "timeout")
+		assert.ErrorIs(t, err, rollbackErr)
+		assert.Equal(t, 1, xaResource.rollbackCnt, "the rollback failure must not trigger a second rollback")
+	})
+}
+
+func TestXAConn_RollbackPreservesEndAndRollbackErrors(t *testing.T) {
+	t.Run("end error", func(t *testing.T) {
+		endErr := errors.New("DM XA_END failed")
+		xaResource := &xaConnContractResource{endErr: endErr}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+		conn.xaErrorClassifier = xa.CreateErrorClassifier(types.DBTypeDM)
+
+		err := conn.Rollback(context.Background())
+
+		assert.ErrorIs(t, err, endErr)
+	})
+
+	t.Run("rollback error", func(t *testing.T) {
+		rollbackErr := errors.New("DM XA_ROLLBACK failed")
+		xaResource := &xaConnContractResource{rollbackErr: rollbackErr}
+		conn, _ := newXAConnForPrepareContractTest(t, xaResource, false)
+		conn.xaErrorClassifier = xa.CreateErrorClassifier(types.DBTypeDM)
+
+		err := conn.Rollback(context.Background())
+
+		assert.ErrorIs(t, err, rollbackErr)
+	})
 }

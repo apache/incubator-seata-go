@@ -295,4 +295,29 @@ db, err := sql.Open(
 
 > PostgreSQL XA relies on prepared transactions. Set `max_prepared_transactions > 0` on the PostgreSQL server before using this mode.
 
+DM XA is currently a development preview and has not been verified against a real DM server and a released Go driver. Do not use it in production yet. Usually call `client.InitPath(...)` to initialize Seata (this registers the SQL wrapper; if you initialize the datasource yourself, call `sql.Init()` once), then pass the selected and licensed DM driver instance as a `database/sql/driver.Driver` to `RegisterDMDriver` before opening `seata-xa-dm`:
+
+```go
+import (
+	stdsql "database/sql"
+	"database/sql/driver"
+
+	"seata.apache.org/seata-go/v2/pkg/client"
+	seataSQL "seata.apache.org/seata-go/v2/pkg/datasource/sql"
+)
+
+func openDMDatabase(dmBaseDriver driver.Driver) (*stdsql.DB, error) {
+	// Call this helper once; the constructor for dmBaseDriver depends on its distribution.
+	client.InitPath("./conf/seatago.yml")
+	if err := seataSQL.RegisterDMDriver(dmBaseDriver); err != nil {
+		return nil, err
+	}
+	return stdsql.Open(seataSQL.SeataXADMDriver, "dm://user:password@127.0.0.1:5236/APP")
+}
+```
+
+The underlying driver's physical connection must implement `driver.ExecerContext` and support named binds and scalar `sql.Out` return values. The current parser accepts direct `dm://user:password@host:port[/schema]` endpoints only; it rejects service groups, address remapping, custom dialers, and read/write routing. The DM server must have `DBMS_XA` enabled (`XA_COMPATIBLE_MODE` 0 or 1; mode 2 disables this package). The adapter currently returns explicit unsupported errors for `Recover` and `Forget`. The TMFAIL mapping, pool behavior, and phase two on a different physical connection still need real server validation, so this preview does not claim complete recovery behavior or a validated compatibility matrix.
+
+`XA_RDONLY` is treated as successful phase one by the shared XA contract, but that path still needs real DM validation. The adapter does not support `XA_SETTIMEOUT` and does not change server settings such as `XA_TRX_IDLE_TIME`, `XA_TRX_IDLE_POLICY`, or the branch limit. For a nonzero XA return code or an unresolved branch, preserve the Seata XID, DM return code, and original driver error for the DM administrator; there is no built-in Recover listing or automatic cleanup yet.
+
 > Full example: [XA Example](https://github.com/apache/incubator-seata-go-samples/tree/main/xa/basic).

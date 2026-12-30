@@ -38,6 +38,9 @@ const _DBType_name = "DBTypeUnknownDBTypeMySQLDBTypePostgreSQLDBTypeSQLServerDBT
 var _DBType_index = [...]uint8{0, 13, 24, 40, 55, 67, 80}
 
 func (i DBType) String() string {
+	if i == DBTypeDM {
+		return "DBTypeDM"
+	}
 	idx := int(i) - 1
 	if i < 1 || idx >= len(_DBType_index)-1 {
 		return "DBType(" + strconv.FormatInt(int64(i), 10) + ")"

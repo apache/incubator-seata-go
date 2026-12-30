@@ -103,6 +103,7 @@ func TestDBTypeConstants(t *testing.T) {
 	assert.Equal(t, DBType(4), DBTypeSQLServer)
 	assert.Equal(t, DBType(5), DBTypeOracle)
 	assert.Equal(t, DBType(6), DBTypeMARIADB)
+	assert.Equal(t, DBType(8), DBTypeDM)
 }
 
 func TestParseDBType(t *testing.T) {
@@ -123,6 +124,10 @@ func TestParseDBType(t *testing.T) {
 		{"sqlserver", "sqlserver", DBTypeSQLServer},
 		{"mssql", "mssql", DBTypeSQLServer},
 		{"mariadb", "mariadb", DBTypeMARIADB},
+		{"dm", "dm", DBTypeDM},
+		{"DM uppercase", "DM", DBTypeDM},
+		{"dameng", "dameng", DBTypeDM},
+		{"seata-xa-dm", "seata-xa-dm", DBTypeDM},
 		{"unknown", "unknown", DBTypeUnknown},
 		{"empty", "", DBTypeUnknown},
 	}

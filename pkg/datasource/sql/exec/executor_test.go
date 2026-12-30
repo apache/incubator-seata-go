@@ -206,6 +206,48 @@ func TestBuildExecutor(t *testing.T) {
 	}
 }
 
+func TestBuildExecutorDMLocalPassThrough(t *testing.T) {
+	originalExecutors := atExecutors
+	originalCommonHook := commonHook
+	originalHookSolts := hookSolts
+	defer func() {
+		atExecutors = originalExecutors
+		commonHook = originalCommonHook
+		hookSolts = originalHookSolts
+	}()
+	atExecutors = make(map[types.DBType]func() SQLExecutor)
+	commonHook = nil
+	hookSolts = map[types.SQLType][]SQLHook{}
+
+	query := "BEGIN NULL; END;"
+	args := []driver.NamedValue{{Ordinal: 1, Name: "value", Value: "kept"}}
+	executor, err := BuildExecutor(types.DBTypeDM, types.Local, query)
+	assert.NoError(t, err)
+	assert.IsType(t, &BaseExecutor{}, executor)
+
+	var gotQuery string
+	var gotArgs []driver.NamedValue
+	result, err := executor.ExecWithNamedValue(context.Background(), &types.ExecContext{
+		Query:       query,
+		NamedValues: args,
+	}, func(_ context.Context, actualQuery string, actualArgs []driver.NamedValue) (types.ExecResult, error) {
+		gotQuery = actualQuery
+		gotArgs = actualArgs
+		return types.NewResult(types.WithResult(driver.RowsAffected(1))), nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, query, gotQuery)
+	assert.Equal(t, args, gotArgs)
+	assert.Equal(t, int64(1), mustRowsAffected(t, result.GetResult()))
+}
+
+func mustRowsAffected(t *testing.T, result driver.Result) int64 {
+	t.Helper()
+	rows, err := result.RowsAffected()
+	assert.NoError(t, err)
+	return rows
+}
+
 // TestBaseExecutor_Interceptors tests the Interceptors method
 func TestBaseExecutor_Interceptors(t *testing.T) {
 	tests := []struct {
