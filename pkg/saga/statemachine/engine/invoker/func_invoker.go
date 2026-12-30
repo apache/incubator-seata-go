@@ -153,15 +153,12 @@ func (f *FuncServiceImpl) initMethod(serviceTaskStateImpl *state.ServiceTaskStat
 	return &method, nil
 }
 
-func (f *FuncServiceImpl) invokeMethod(method *reflect.Value, args []reflect.Value, serviceTaskStateImpl *state.ServiceTaskStateImpl, retryCountMap map[state.Retry]int) ([]reflect.Value, error, bool) {
-	var res []reflect.Value
-	var resErr error
-	var shouldRetry bool
-
+func (f *FuncServiceImpl) invokeMethod(method *reflect.Value, args []reflect.Value, serviceTaskStateImpl *state.ServiceTaskStateImpl, retryCountMap map[state.Retry]int) (res []reflect.Value, resErr error, shouldRetry bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			errStr := fmt.Sprintf("%v", r)
 			retry := f.matchRetry(serviceTaskStateImpl, errStr)
+			res = nil
 			resErr = errors.New(errStr)
 			if retry != nil {
 				shouldRetry = f.needRetry(serviceTaskStateImpl, retryCountMap, retry, resErr)
