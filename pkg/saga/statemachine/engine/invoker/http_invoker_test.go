@@ -24,7 +24,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,14 +176,17 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var ctx context.Context
-			var cancel context.CancelFunc
-			if tt.deadline {
-				ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
-			} else {
-				ctx, cancel = context.WithCancel(context.Background())
-			}
+			baseContext, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			var ctx context.Context = baseContext
+			var deadlineContext *httpRetryDeadlineContext
+			if tt.deadline {
+				deadlineContext = &httpRetryDeadlineContext{
+					Context: baseContext, waiting: make(chan struct{}),
+				}
+				ctx = deadlineContext
+				captureHTTPRetryLogs(t, func() { deadlineContext.armed.Store(true) })
+			}
 			if tt.cancelBefore {
 				cancel()
 			}
@@ -216,11 +221,28 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 			retry.SetIntervalSecond(2)
 			retry.SetMaxAttempt(1)
 			done := make(chan error, 1)
+			finished := make(chan struct{})
 			go func() {
+				defer close(finished)
 				_, err := invoker.Invoke(ctx, nil, task)
 				done <- err
 			}()
-			if !tt.cancelBefore && !tt.deadline {
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-finished:
+				case <-time.After(3 * time.Second):
+					t.Error("Invoke did not finish during cleanup")
+				}
+			})
+			if tt.deadline {
+				select {
+				case <-deadlineContext.waiting:
+					cancel()
+				case <-time.After(time.Second):
+					t.Fatal("HTTP retry did not reach its backoff wait")
+				}
+			} else if !tt.cancelBefore {
 				select {
 				case <-attempted:
 					cancel()
@@ -243,6 +265,12 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 					assert.Contains(t, err.Error(), "HTTP error: 500 - fail")
 				}
 				if tt.contextError {
+					var requestError *url.Error
+					if assert.ErrorAs(t, err, &requestError) {
+						assert.Equal(t, "Post", requestError.Op)
+						assert.Equal(t, "http://example.invalid/test", requestError.URL)
+						assert.ErrorIs(t, requestError, context.Canceled)
+					}
 					assert.Equal(t, 1, strings.Count(err.Error(), ctx.Err().Error()))
 				}
 			case <-time.After(time.Second):
@@ -260,6 +288,84 @@ func TestHTTPInvokerRetryCancellation(t *testing.T) {
 			}
 			if got := attempts.Load(); got != wantAttempts {
 				t.Errorf("HTTP attempts = %d, want %d", got, wantAttempts)
+			}
+		})
+	}
+}
+
+// The deadline is triggered by the test after the retry select reads Done.
+type httpRetryDeadlineContext struct {
+	context.Context
+	armed   atomic.Bool
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *httpRetryDeadlineContext) Done() <-chan struct{} {
+	if c.armed.Load() {
+		c.once.Do(func() { close(c.waiting) })
+	}
+	return c.Context.Done()
+}
+
+func (c *httpRetryDeadlineContext) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+type httpRetryBoundaryContext struct {
+	context.Context
+	cancel context.CancelFunc
+	armed  atomic.Bool
+}
+
+func (c *httpRetryBoundaryContext) Err() error {
+	err := c.Context.Err()
+	// Cancel after the post-backoff check has observed a live context.
+	if c.armed.Swap(false) {
+		c.cancel()
+	}
+	return err
+}
+
+func TestHTTPInvokerCancellationBetweenRetries(t *testing.T) {
+	for _, transportFailure := range []bool{false, true} {
+		name := "HTTP failure"
+		if transportFailure {
+			name = "transport failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			baseContext, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := &httpRetryBoundaryContext{Context: baseContext, cancel: cancel}
+			captureHTTPRetryLogs(t, func() { ctx.armed.Store(true) })
+			var attempts atomic.Int32
+			transportErr := errors.New("transport fail")
+			client := NewHTTPClient("test", "http://example.invalid/", &http.Client{
+				Transport: retryRoundTripper(func(*http.Request) (*http.Response, error) {
+					attempts.Add(1)
+					if transportFailure {
+						return nil, transportErr
+					}
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Body:       io.NopCloser(strings.NewReader("fail")),
+					}, nil
+				}),
+			})
+			task := newHTTPServiceTaskStateWithRetry().(*state.ServiceTaskStateImpl)
+			retry := task.Retry()[0].(*state.RetryImpl)
+			retry.SetIntervalSecond(0)
+			retry.SetMaxAttempt(1)
+			_, err := client.Call(ctx, task, nil)
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, int32(1), attempts.Load())
+			if transportFailure {
+				assert.ErrorIs(t, err, transportErr)
+			} else if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "HTTP error: 503 - fail")
 			}
 		})
 	}

@@ -109,10 +109,22 @@ func NewHTTPClient(serviceName string, baseURL string, client *http.Client) *HTT
 
 func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.ServiceTaskStateImpl, input []any) ([]reflect.Value, error) {
 	retryCountMap := make(map[state.Retry]int)
+	var lastErr error
+	interrupted := func(ctxErr error) error {
+		cause := ctxErr
+		if lastErr != nil {
+			if !errors.Is(lastErr, ctxErr) {
+				return fmt.Errorf("invoke Service[%s] interrupted by context: %w (last err: %w)",
+					serviceTaskStateImpl.ServiceName(), ctxErr, lastErr)
+			}
+			cause = lastErr
+		}
+		return fmt.Errorf("invoke Service[%s] interrupted by context: %w",
+			serviceTaskStateImpl.ServiceName(), cause)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
-				serviceTaskStateImpl.ServiceName(), err)
+			return nil, interrupted(err)
 		}
 		res, err, shouldRetry := func() (res []reflect.Value, resErr error, shouldRetry bool) {
 			defer func() {
@@ -172,13 +184,9 @@ func (h *HTTPClientImpl) Call(ctx context.Context, serviceTaskStateImpl *state.S
 			}, nil, false
 		}()
 
+		lastErr = err
 		if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
-			if !errors.Is(err, ctxErr) {
-				return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w (last err: %w)",
-					serviceTaskStateImpl.ServiceName(), ctxErr, err)
-			}
-			return nil, fmt.Errorf("invoke Service[%s] interrupted by context: %w",
-				serviceTaskStateImpl.ServiceName(), ctxErr)
+			return nil, interrupted(ctxErr)
 		}
 		if !shouldRetry {
 			if err != nil {
