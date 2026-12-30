@@ -295,4 +295,29 @@ db, err := sql.Open(
 
 > PostgreSQL XA 依赖 prepared transaction，使用前需要在 PostgreSQL 服务端开启 `max_prepared_transactions > 0`。
 
+达梦 DM XA 目前是开发预览，尚未通过真实 DM 服务端和正式 Go driver 验证，不建议用于生产。通常先调用 `client.InitPath(...)` 初始化 Seata（该路径会注册 SQL wrapper；如果自行初始化数据源，则调用 `sql.Init()` 一次），再把所选且获授权的 DM driver 实例作为 `database/sql/driver.Driver` 传给 `RegisterDMDriver`，然后使用 `seata-xa-dm`：
+
+```go
+import (
+	stdsql "database/sql"
+	"database/sql/driver"
+
+	"seata.apache.org/seata-go/v2/pkg/client"
+	seataSQL "seata.apache.org/seata-go/v2/pkg/datasource/sql"
+)
+
+func openDMDatabase(dmBaseDriver driver.Driver) (*stdsql.DB, error) {
+	// 此函数只调用一次；dmBaseDriver 的构造方式依 DM driver 发行版而定。
+	client.InitPath("./conf/seatago.yml")
+	if err := seataSQL.RegisterDMDriver(dmBaseDriver); err != nil {
+		return nil, err
+	}
+	return stdsql.Open(seataSQL.SeataXADMDriver, "dm://user:password@127.0.0.1:5236/APP")
+}
+```
+
+底层 driver 的物理连接必须实现 `driver.ExecerContext`，并支持命名 bind 与标量 `sql.Out` 返回值。当前 parser 只接受直连 `dm://user:password@host:port[/schema]`，不接受服务组、地址映射、自定义拨号或读写路由。DM 服务端需启用 `DBMS_XA`（`XA_COMPATIBLE_MODE` 为 0 或 1；为 2 时该系统包不可用）。当前适配器仍显式返回 `Recover` 和 `Forget` unsupported；TMFAIL 映射与连接池/跨连接二阶段尚无真实服务端验证，因此本开发预览不能视作完整恢复能力或已验证兼容矩阵。
+
+`XA_RDONLY` 会按公共 XA 合约视为一期成功；这条路径仍待真实 DM 验证。适配器尚不支持 `XA_SETTIMEOUT`，不会修改 `XA_TRX_IDLE_TIME`、`XA_TRX_IDLE_POLICY` 或分支上限等服务端参数。遇到非零 XA 返回码或未决分支时，请保留 Seata XID、DM 返回码与 driver 原始错误并交由 DM 管理员核查；当前没有内置 Recover 列表或自动清理能力。
+
 > 完整示例可参考：[XA 模式示例](https://github.com/apache/incubator-seata-go-samples/tree/main/xa/basic)。

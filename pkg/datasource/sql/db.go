@@ -133,6 +133,12 @@ func (db *DBResource) init() {
 		db.shouldBeHeld = true
 		return
 	}
+	// DBMS_XA does not need a database version for any current XA policy. The
+	// generic SELECT VERSION() probe is not valid DM SQL, so do not open a
+	// connection just to issue a database-specific query that DM cannot use.
+	if db.dbType == types.DBTypeDM {
+		return
+	}
 	if db.dbType != types.DBTypeMySQL && db.dbType != types.DBTypeMARIADB {
 		return
 	}

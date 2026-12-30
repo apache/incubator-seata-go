@@ -92,6 +92,10 @@ const (
 	IndexFullText
 )
 
+// Database types added after the original enum are declared separately to
+// keep the historical iota values (including IndexType values) stable.
+const DBTypeDM DBType = 8
+
 func ParseDBType(driverName string) DBType {
 	switch strings.ToLower(driverName) {
 	case "mysql":
@@ -104,6 +108,8 @@ func ParseDBType(driverName string) DBType {
 		return DBTypeSQLServer
 	case "mariadb":
 		return DBTypeMARIADB
+	case "dm", "dameng", "seata-xa-dm":
+		return DBTypeDM
 	default:
 		return DBTypeUnknown
 	}

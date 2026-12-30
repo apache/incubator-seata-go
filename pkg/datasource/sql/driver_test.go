@@ -48,6 +48,10 @@ func initMockResourceManager(branchType branch.BranchType, ctrl *gomock.Controll
 	return mockResourceMgr
 }
 
+func TestDMDescriptorDoesNotCreateATMetaCache(t *testing.T) {
+	assert.Nil(t, dmDriverDescriptor.newTableMetaCache)
+}
+
 func Test_seataATDriver_Open(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

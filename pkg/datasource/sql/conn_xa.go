@@ -630,7 +630,11 @@ func (c *XAConn) rollbackEndFlag() int {
 }
 
 func (c *XAConn) rollbackErrorHandle(branchID uint64, cause error) error {
-	return fmt.Errorf("failed to rollback xa branch on [%v] - [%v]: %w", c.txCtx.XID, branchID, cause)
+	xid := "<unknown>"
+	if c.txCtx != nil && c.txCtx.XID != "" {
+		xid = c.txCtx.XID
+	}
+	return fmt.Errorf("failed to rollback xa branch on [%s] - [%d]: %w", xid, branchID, cause)
 }
 
 func (c *XAConn) Commit(ctx context.Context) error {
@@ -647,7 +651,7 @@ func (c *XAConn) Commit(ctx context.Context) error {
 		return c.commitErrorHandle(ctx, err)
 	}
 
-	if err := c.checkTimeout(ctx, now); err != nil {
+	if err := c.checkTimeout(now); err != nil {
 		return c.commitErrorHandle(ctx, err)
 	}
 
@@ -678,6 +682,10 @@ func (c *XAConn) Commit(ctx context.Context) error {
 
 func (c *XAConn) commitErrorHandle(ctx context.Context, cause error) error {
 	if err := c.XaRollback(ctx, c.xaBranchXid); err != nil {
+		// This is still the phase-one cleanup path. If rollback did not confirm
+		// completion, do not reuse the physical session or retain it as a keeper.
+		c.invalidate()
+		c.releaseIfNecessary()
 		cause = errors.Join(cause,
 			fmt.Errorf("failed to rollback XA branch after commit-failure xid:%s, err:%w", c.txCtx.XID, err))
 	}
@@ -696,9 +704,8 @@ func (c *XAConn) shouldDetachFromPool() bool {
 	return c.isConnKept && c.ShouldBeHeld() && c.xaBranchXid != nil && !c.prepareTime.IsZero()
 }
 
-func (c *XAConn) checkTimeout(ctx context.Context, now time.Time) error {
+func (c *XAConn) checkTimeout(now time.Time) error {
 	if now.Sub(c.branchRegisterTime) > xaConnTimeout {
-		c.XaRollback(ctx, c.xaBranchXid)
 		return fmt.Errorf("XA branch timeout error xid:%s", c.txCtx.XID)
 	}
 	return nil

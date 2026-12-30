@@ -27,7 +27,10 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 )
 
-// ErrXAReadOnly indicates prepare found a read-only branch that needs no phase-two work.
+// ErrXAReadOnly indicates that prepare found a read-only branch that the
+// resource manager completed, so it needs no phase-two work. XAResource.XAPrepare
+// implementations should return this sentinel (or wrap it) when the database
+// reports XA_RDONLY. The XAReadOnly integer constant below remains the XA return code.
 var ErrXAReadOnly = errors.New("xa branch is read-only")
 
 const (

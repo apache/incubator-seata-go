@@ -63,12 +63,15 @@ const (
 	SeataXAPostgresDriver = "seata-xa-postgres"
 	// SeataXAOracleDriver Oracle driver for XA mode
 	SeataXAOracleDriver = "seata-xa-oracle"
+	// SeataXADMDriver DM driver for XA mode
+	SeataXADMDriver = "seata-xa-dm"
 )
 
 type driverDescriptor struct {
 	dbType            types.DBType
 	target            driver.Driver
 	parseDBName       func(dsn string) (string, error)
+	parseResourceID   func(dsn string) (string, error)
 	newTableMetaCache func(db *sql.DB, dbName string) datasource.TableMetaCache
 }
 
@@ -135,6 +138,7 @@ func initDriver() {
 			targetName: "oracle",
 		},
 	})
+	initDMDriver()
 }
 
 type seataATDriver struct {
@@ -251,8 +255,12 @@ func (d *seataDriver) getOpenConnectorProxy(connector driver.Connector, dbType t
 	if err != nil {
 		return nil, fmt.Errorf("parse db name: %w", err)
 	}
+	resourceID, err := resourceIDForDescriptor(d.descriptor, dataSourceName)
+	if err != nil {
+		return nil, fmt.Errorf("parse resource id: %w", err)
+	}
 	options := []dbOption{
-		withResourceID(parseResourceID(dataSourceName, dbType)),
+		withResourceID(resourceID),
 		withTarget(db),
 		withBranchType(d.branchType),
 		withDBType(dbType),
@@ -286,6 +294,13 @@ func (d *seataDriver) getOpenConnectorProxy(connector driver.Connector, dbType t
 		dbType:       dbType,
 		dbName:       dbName,
 	}, nil
+}
+
+func resourceIDForDescriptor(descriptor driverDescriptor, dsn string) (string, error) {
+	if descriptor.parseResourceID != nil {
+		return descriptor.parseResourceID(dsn)
+	}
+	return parseResourceID(dsn, descriptor.dbType), nil
 }
 
 func parseMySQLDBName(dsn string) (string, error) {

@@ -53,6 +53,13 @@ type (
 // BuildExecutor use db type and transaction type to build an executor. the executor can
 // add custom hook, and intercept the user's business sql to generate the undo log.
 func BuildExecutor(dbType types.DBType, transactionMode types.TransactionMode, query string) (SQLExecutor, error) {
+	// DM is XA-only in Seata-Go. In Local mode, legacy Query and prepared
+	// statement paths still pass through BuildExecutor; route those calls directly
+	// to the driver instead of requiring a nonexistent DM AT executor.
+	if dbType == types.DBTypeDM && transactionMode == types.Local {
+		return newXAExecutor(commonHook), nil
+	}
+
 	// Hook selection only needs the statement type. Table identities are bound
 	// by the AT execution path before it reads metadata or builds images.
 	parseContext, err := parser.ParseSQLForDB(query, dbType)
