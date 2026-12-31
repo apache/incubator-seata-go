@@ -44,6 +44,14 @@ var (
 	lockConflictError = errors.New("lock conflict error")
 )
 
+// shouldRetryLockConflict reports whether a SELECT ... FOR UPDATE attempt
+// failed only because the global lock is held by another transaction.
+// Those failures are transient and should be retried with backoff until
+// the lock config expires; every other error should fail fast.
+func shouldRetryLockConflict(err error) bool {
+	return errors.Is(err, lockConflictError)
+}
+
 type selectForUpdateExecutor struct {
 	baseExecutor
 
@@ -114,7 +122,7 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 	for bf.Ongoing() {
 		log.Infof("calling doExecContext")
 		result, err = s.doExecContext(ctx, f)
-		if err == nil || errors.Is(err, lockConflictError) {
+		if err == nil || !shouldRetryLockConflict(err) {
 			break
 		}
 		bf.Wait()
