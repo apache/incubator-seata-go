@@ -65,15 +65,23 @@ func (s *FileRegistryService) Lookup(key string) ([]*ServiceInstance, error) {
 	addrs := strings.Split(addrStr, endPointSplitChar)
 	instances := make([]*ServiceInstance, 0)
 	for _, addr := range addrs {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
 		host, port, err := net.SplitIPPortStr(addr)
 		if err != nil {
-			log.Errorf("endpoint err. endpoint: %s", addr)
+			log.Errorf("endpoint err. endpoint: %q", addr)
 			return nil, err
 		}
 		instances = append(instances, &ServiceInstance{
 			Addr: host,
 			Port: port,
 		})
+	}
+	if len(instances) == 0 {
+		log.Errorf("endpoint is empty. key: %s group: %s", key, group)
+		return nil, fmt.Errorf("endpoint is empty. key: %s group: %s", key, group)
 	}
 	return instances, nil
 }

@@ -226,6 +226,73 @@ func TestFileRegistryService_Lookup(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "multi endpoints with whitespace and trailing semicolon",
+			args: args{
+				key: "default_tx_group",
+			},
+			fields: fields{
+				serviceConfig: &ServiceConfig{
+					VgroupMapping: map[string]string{
+						"default_tx_group": "default",
+					},
+					Grouplist: map[string]string{
+						"default": "127.0.0.1:8091 ; \n192.168.0.1:8092;",
+					},
+				},
+			},
+			want: []*ServiceInstance{
+				{
+					Addr: "127.0.0.1",
+					Port: 8091,
+				},
+				{
+					Addr: "192.168.0.1",
+					Port: 8092,
+				},
+			},
+		},
+		{
+			name: "ipv6 endpoint with leading space",
+			args: args{
+				key: "default_tx_group",
+			},
+			fields: fields{
+				serviceConfig: &ServiceConfig{
+					VgroupMapping: map[string]string{
+						"default_tx_group": "default",
+					},
+					Grouplist: map[string]string{
+						"default": " [::1]:8091",
+					},
+				},
+			},
+			want: []*ServiceInstance{
+				{
+					Addr: "::1",
+					Port: 8091,
+				},
+			},
+		},
+		{
+			name: "whitespace and semicolon only endpoints",
+			args: args{
+				key: "default_tx_group",
+			},
+			fields: fields{
+				serviceConfig: &ServiceConfig{
+					VgroupMapping: map[string]string{
+						"default_tx_group": "default",
+					},
+					Grouplist: map[string]string{
+						"default": " ; ",
+					},
+				},
+			},
+			want:       nil,
+			wantErr:    true,
+			wantErrMsg: "endpoint is empty. key: default_tx_group group: default",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
