@@ -113,6 +113,13 @@ func TestBuildSelectPKSQL_PostgreSQL(t *testing.T) {
 	assert.NotContains(t, selSQL, "SQL_NO_CACHE")
 }
 
+func TestShouldRetryLockConflict(t *testing.T) {
+	assert.True(t, shouldRetryLockConflict(lockConflictError))
+	assert.True(t, shouldRetryLockConflict(errors.Join(lockConflictError, errors.New("close rows failed"))))
+	assert.False(t, shouldRetryLockConflict(nil))
+	assert.False(t, shouldRetryLockConflict(errors.New("some other error")))
+}
+
 func TestBuildLockKey(t *testing.T) {
 	e := selectForUpdateExecutor{}
 
