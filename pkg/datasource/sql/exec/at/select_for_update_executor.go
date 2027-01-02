@@ -156,7 +156,7 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 		// Roll back the failed attempt before backoff; for caller-owned transactions
 		// this only rolls back the savepoint and does not release InnoDB row locks.
 		if rollErr := s.rollbackAttempt(ctx, originalAutoCommit); rollErr != nil {
-			return nil, errors.Join(joinContextErr(err, ctx.Err()), rollErr)
+			return nil, markUnsafeCleanup(errors.Join(joinContextErr(err, ctx.Err()), rollErr))
 		}
 		bf.Wait()
 	}
@@ -168,10 +168,10 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 			err = joinContextErr(err, ctx.Err())
 		}
 		if closeErr := closeQueryResultRows(result); closeErr != nil {
-			err = errors.Join(err, closeErr)
+			err = wrapNonRetryable(errors.Join(err, closeErr))
 		}
 		if rollErr := s.rollbackAttempt(ctx, originalAutoCommit); rollErr != nil {
-			return nil, errors.Join(err, rollErr)
+			return nil, markUnsafeCleanup(errors.Join(err, rollErr))
 		}
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 			if closeErr := closeQueryResultRows(result); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
-			return nil, err
+			return nil, markUnsafeCleanup(err)
 		}
 		s.tx = nil
 		s.savepointName = ""
@@ -226,6 +226,20 @@ func joinContextErr(err, ctxErr error) error {
 		return errors.Join(err, ctxErr)
 	}
 	return err
+}
+
+func wrapNonRetryable(err error) error {
+	if !errors.Is(err, driver.ErrBadConn) {
+		return err
+	}
+	return types.NonRetryableError{Cause: err}
+}
+
+func markUnsafeCleanup(err error) error {
+	if err == nil {
+		return nil
+	}
+	return wrapNonRetryable(types.UnsafeConnectionError{Cause: err})
 }
 
 func closeQueryResultRows(result types.ExecResult) error {
@@ -278,7 +292,9 @@ func (s *selectForUpdateExecutor) doExecContext(ctx context.Context, f exec.Call
 		return nil, err
 	}
 	lockKey, err := s.buildLockKey(keyRows, s.metaData)
-	err = errors.Join(err, keyRows.Close())
+	if closeErr := keyRows.Close(); closeErr != nil {
+		err = errors.Join(err, wrapNonRetryable(closeErr))
+	}
 	log.Infof("primary key query completed, lockKey: %s, err: %v", lockKey, err)
 
 	if err != nil {
@@ -288,7 +304,10 @@ func (s *selectForUpdateExecutor) doExecContext(ctx context.Context, f exec.Call
 	result, err := f(ctx, s.execContext.Query, s.execContext.NamedValues)
 	if err != nil {
 		if closeErr := closeQueryResultRows(result); closeErr != nil {
-			err = errors.Join(err, rowsCloseError{cause: closeErr})
+			err = errors.Join(err, rowsCloseError{cause: wrapNonRetryable(closeErr)})
+			if errors.Is(err, driver.ErrBadConn) {
+				err = wrapNonRetryable(err)
+			}
 		}
 		return nil, err
 	}
@@ -311,7 +330,10 @@ func (s *selectForUpdateExecutor) doExecContext(ctx context.Context, f exec.Call
 	}
 	// A query result must be closed before rolling back to the savepoint.
 	if closeErr := closeQueryResultRows(result); closeErr != nil {
-		err = errors.Join(err, rowsCloseError{cause: closeErr})
+		err = errors.Join(err, rowsCloseError{cause: wrapNonRetryable(closeErr)})
+		if errors.Is(err, driver.ErrBadConn) {
+			err = wrapNonRetryable(err)
+		}
 	}
 	return nil, err
 }

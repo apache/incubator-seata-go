@@ -792,6 +792,97 @@ func TestSelectForUpdateExecutor_CleanupFailures(t *testing.T) {
 		require.ErrorIs(t, err, closeErr)
 		assert.False(t, f.execCtx.IsAutoCommit)
 	})
+
+	t.Run("bad_conn_cleanup_errors_do_not_expose_driver_bad_conn", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			autoCommit bool
+			setup      func(*testing.T, *gomock.Controller, *selectForUpdateTestFixture) driver.Rows
+			wantErr    error
+		}{
+			{
+				name:       "rows_close_bad_conn",
+				autoCommit: false,
+				setup: func(t *testing.T, ctrl *gomock.Controller, f *selectForUpdateTestFixture) driver.Rows {
+					rows := mock.NewMockTestDriverRows(ctrl)
+					var spName string
+					gomock.InOrder(
+						expectSavepointCreate(t, f.conn, &spName, nil),
+						f.conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), f.execCtx.NamedValues).Return(newPKDriverRows(ctrl), nil),
+						f.dsm.EXPECT().LockQuery(gomock.Any(), gomock.Any()).Return(false, nil),
+						rows.EXPECT().Close().Return(driver.ErrBadConn),
+						expectSavepointRollback(t, f.conn, &spName, nil),
+					)
+					return rows
+				},
+				wantErr: lockConflictError,
+			},
+			{
+				name:       "savepoint_rollback_bad_conn",
+				autoCommit: false,
+				setup: func(t *testing.T, ctrl *gomock.Controller, f *selectForUpdateTestFixture) driver.Rows {
+					rows := mock.NewMockTestDriverRows(ctrl)
+					var spName string
+					gomock.InOrder(
+						expectSavepointCreate(t, f.conn, &spName, nil),
+						f.conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), f.execCtx.NamedValues).Return(newPKDriverRows(ctrl), nil),
+						f.dsm.EXPECT().LockQuery(gomock.Any(), gomock.Any()).Return(false, nil),
+						rows.EXPECT().Close().Return(nil),
+						expectSavepointRollback(t, f.conn, &spName, driver.ErrBadConn),
+					)
+					return rows
+				},
+				wantErr: lockConflictError,
+			},
+			{
+				name:       "tx_rollback_bad_conn",
+				autoCommit: true,
+				setup: func(_ *testing.T, ctrl *gomock.Controller, f *selectForUpdateTestFixture) driver.Rows {
+					tx := mock.NewMockTestDriverTx(ctrl)
+					rows := mock.NewMockTestDriverRows(ctrl)
+					gomock.InOrder(
+						f.conn.EXPECT().Begin().Return(tx, nil),
+						f.conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), f.execCtx.NamedValues).Return(newPKDriverRows(ctrl), nil),
+						f.dsm.EXPECT().LockQuery(gomock.Any(), gomock.Any()).Return(false, nil),
+						rows.EXPECT().Close().Return(nil),
+						tx.EXPECT().Rollback().Return(driver.ErrBadConn),
+					)
+					return rows
+				},
+				wantErr: lockConflictError,
+			},
+			{
+				name:       "tx_commit_bad_conn",
+				autoCommit: true,
+				setup: func(_ *testing.T, ctrl *gomock.Controller, f *selectForUpdateTestFixture) driver.Rows {
+					tx := mock.NewMockTestDriverTx(ctrl)
+					rows := mock.NewMockTestDriverRows(ctrl)
+					gomock.InOrder(
+						f.conn.EXPECT().Begin().Return(tx, nil),
+						f.conn.EXPECT().QueryContext(gomock.Any(), gomock.Any(), f.execCtx.NamedValues).Return(newPKDriverRows(ctrl), nil),
+						f.dsm.EXPECT().LockQuery(gomock.Any(), gomock.Any()).Return(true, nil),
+						tx.EXPECT().Commit().Return(driver.ErrBadConn),
+						rows.EXPECT().Close().Return(nil),
+					)
+					return rows
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl, f := newSelectForUpdateTestFixture(t, types.DBTypeMySQL, 1, tc.autoCommit, true)
+				rows := tc.setup(t, ctrl, f)
+				res, err := f.executor.ExecContext(context.Background(), func(_ context.Context, _ string, _ []driver.NamedValue) (types.ExecResult, error) {
+					return types.NewResult(types.WithRows(rows)), nil
+				})
+				require.Nil(t, res)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				}
+				require.ErrorContains(t, err, driver.ErrBadConn.Error())
+				require.NotErrorIs(t, err, driver.ErrBadConn)
+			})
+		}
+	})
 }
 
 func TestSelectForUpdateExecutor_ContextCancellation(t *testing.T) {

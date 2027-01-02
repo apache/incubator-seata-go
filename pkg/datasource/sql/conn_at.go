@@ -33,16 +33,8 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
-// nonRetryableATError preserves the commit error without exposing the retry signal to database/sql.
-type nonRetryableATError struct{ cause error }
-
-func (e nonRetryableATError) Error() string { return e.cause.Error() }
-
-func (e nonRetryableATError) Is(target error) bool {
-	return target != driver.ErrBadConn && errors.Is(e.cause, target)
-}
-
-func (e nonRetryableATError) As(target any) bool { return errors.As(e.cause, target) }
+// nonRetryableATError preserves the error without exposing the retry signal to database/sql.
+type nonRetryableATError = types.NonRetryableError
 
 // ATConn is a database connection proxy for AT transactions.
 // Conn is assumed to be stateful.
@@ -156,7 +148,18 @@ func (c *ATConn) execute(ctx context.Context, query string, args []driver.NamedV
 		return nil, err
 	}
 	execCtx := c.newExecContext(c.txCtx, query, nil, args)
-	return executor.ExecWithNamedValue(ctx, execCtx, run)
+	ret, err := executor.ExecWithNamedValue(ctx, execCtx, run)
+	if err != nil {
+		var (
+			nonRetryable nonRetryableATError
+			unsafeConn   types.UnsafeConnectionError
+		)
+		if errors.As(err, &nonRetryable) || errors.As(err, &unsafeConn) {
+			c.invalidate()
+		}
+		return nil, err
+	}
+	return ret, nil
 }
 
 // Begin starts a local transaction with the same connection state as BeginTx.
@@ -247,7 +250,8 @@ func (c *ATConn) createTxAndExecIfNeeded(ctx context.Context, f func() (types.Ex
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			if errors.Is(err, driver.ErrBadConn) {
-				return nil, nonRetryableATError{cause: err}
+				c.invalidate()
+				return nil, nonRetryableATError{Cause: err}
 			}
 			return nil, err
 		}
@@ -300,7 +304,12 @@ func (c *ATConn) rollbackCreatedTx(tx driver.Tx, execErr error) error {
 	rollbackErr := tx.Rollback()
 	if rollbackErr != nil {
 		log.Errorf("conn at rollback error:%v", rollbackErr)
-		return errors.Join(execErr, rollbackErr)
+		c.invalidate()
+		joined := errors.Join(execErr, rollbackErr)
+		if errors.Is(joined, driver.ErrBadConn) {
+			return nonRetryableATError{Cause: joined}
+		}
+		return joined
 	}
 
 	return execErr

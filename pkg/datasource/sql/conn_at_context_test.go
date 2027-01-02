@@ -22,14 +22,18 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	atexec "seata.apache.org/seata-go/v2/pkg/datasource/sql/exec/at"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/mock"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/undo"
@@ -724,4 +728,387 @@ func TestATContextLegacyBeginReleasesConnection(t *testing.T) {
 			require.NoError(t, tx.Rollback())
 		})
 	}
+}
+
+func TestATContextSelectForUpdateCleanupBadConnDoesNotReplay(t *testing.T) {
+	prevLockConfig := atexec.LockConfig
+	atexec.LockConfig = rm.LockConfig{
+		RetryTimes:    1,
+		RetryInterval: time.Millisecond,
+	}
+	t.Cleanup(func() { atexec.LockConfig = prevLockConfig })
+
+	tests := []struct {
+		name             string
+		rowsCloseErr     error
+		savepointRollErr error
+		outerRollbackErr error
+	}{
+		{
+			name:             "savepoint rollback ErrBadConn and outer rollback ErrBadConn",
+			savepointRollErr: driver.ErrBadConn,
+			outerRollbackErr: driver.ErrBadConn,
+		},
+		{
+			name:             "wrapped savepoint rollback ErrBadConn and outer rollback succeeds",
+			savepointRollErr: fmt.Errorf("rollback failed: %w", driver.ErrBadConn),
+		},
+		{
+			name:             "savepoint rollback ErrBadConn and outer rollback succeeds",
+			savepointRollErr: driver.ErrBadConn,
+		},
+		{
+			name:             "outer rollback ErrBadConn after savepoint rollback",
+			outerRollbackErr: driver.ErrBadConn,
+		},
+		{
+			name:         "rows close ErrBadConn after lock conflict",
+			rowsCloseErr: driver.ErrBadConn,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			targetConn := mock.NewMockTestDriverConn(ctrl)
+			var closeCount atomic.Int32
+			targetConn.EXPECT().Close().Times(1).DoAndReturn(func() error {
+				closeCount.Add(1)
+				return nil
+			})
+			target := mock.NewMockTestDriverConnector(ctrl)
+			target.EXPECT().Connect(gomock.Any()).Times(1).Return(targetConn, nil)
+
+			manager := mock.NewMockDataSourceManager(ctrl)
+			manager.SetBranchType(branch.BranchTypeAT)
+			registerResourceManagerForTest(t, manager)
+
+			meta := mock.NewMockTableMetaCache(ctrl)
+			db := sql.OpenDB(&seataATConnector{seataConnector: &seataConnector{
+				target: target,
+				res: &DBResource{
+					dbType:     types.DBTypeMySQL,
+					resourceID: atContextTestResourceID,
+					metaCache:  meta,
+				},
+				dbType: types.DBTypeMySQL,
+				dbName: "seata_client",
+			}})
+			defer func() { require.NoError(t, db.Close()) }()
+
+			ctx := atContextWithXID("bound-xid")
+			const businessSQL = "SELECT balance FROM account WHERE id = ? FOR UPDATE"
+			args := []driver.NamedValue{{Ordinal: 1, Value: int64(1)}}
+			targetTx := mock.NewMockTestDriverTx(ctrl)
+			businessRows := mock.NewMockTestDriverRows(ctrl)
+
+			expectATContextTable(t, meta, types.DBTypeMySQL, targetConn)
+			var execCalls atomic.Int32
+			gomock.InOrder(
+				targetConn.EXPECT().BeginTx(ctx, gomock.Any()).Times(1).Return(targetTx, nil),
+				targetConn.EXPECT().ExecContext(ctx, gomock.Any(), nil).Times(1).DoAndReturn(
+					func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+						require.True(t, strings.HasPrefix(query, "SAVEPOINT "), query)
+						return driver.ResultNoRows, nil
+					},
+				),
+				targetConn.EXPECT().QueryContext(ctx, gomock.Not(businessSQL), args).Times(1).
+					Return(&batchATRows{columns: []string{"id"}, data: [][]driver.Value{{int64(1)}}}, nil),
+				targetConn.EXPECT().QueryContext(ctx, businessSQL, args).Times(1).DoAndReturn(
+					func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+						execCalls.Add(1)
+						return businessRows, nil
+					},
+				),
+				manager.EXPECT().LockQuery(ctx, rm.LockQueryParam{
+					BranchType: branch.BranchTypeAT,
+					ResourceId: atContextTestResourceID,
+					Xid:        "bound-xid",
+					LockKeys:   "account:1",
+				}).Times(1).Return(false, nil),
+				businessRows.EXPECT().Close().Times(1).Return(tc.rowsCloseErr),
+				targetConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), nil).Times(1).DoAndReturn(
+					func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+						require.True(t, strings.HasPrefix(query, "ROLLBACK TO SAVEPOINT "), query)
+						return driver.ResultNoRows, tc.savepointRollErr
+					},
+				),
+				targetTx.EXPECT().Rollback().Times(1).Return(tc.outerRollbackErr),
+			)
+
+			rows, err := db.QueryContext(ctx, businessSQL, int64(1))
+			require.Nil(t, rows)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "lock conflict error")
+			require.ErrorContains(t, err, driver.ErrBadConn.Error())
+			require.NotErrorIs(t, err, driver.ErrBadConn)
+			require.Equal(t, int32(1), execCalls.Load())
+			require.Equal(t, int32(1), closeCount.Load())
+		})
+	}
+}
+
+func TestATContextSelectForUpdateOrdinaryCloseErrorPreservesCallerTx(t *testing.T) {
+	prevLockConfig := atexec.LockConfig
+	atexec.LockConfig = rm.LockConfig{
+		RetryTimes:    3,
+		RetryInterval: time.Millisecond,
+	}
+	t.Cleanup(func() { atexec.LockConfig = prevLockConfig })
+
+	ctrl := gomock.NewController(t)
+	targetConn := mock.NewMockTestDriverConn(ctrl)
+	targetConn.EXPECT().Close().Times(1).Return(nil)
+	target := mock.NewMockTestDriverConnector(ctrl)
+	target.EXPECT().Connect(gomock.Any()).Times(1).Return(targetConn, nil)
+
+	manager := mock.NewMockDataSourceManager(ctrl)
+	manager.SetBranchType(branch.BranchTypeAT)
+	registerResourceManagerForTest(t, manager)
+
+	meta := mock.NewMockTableMetaCache(ctrl)
+	db := sql.OpenDB(&seataATConnector{seataConnector: &seataConnector{
+		target: target,
+		res: &DBResource{
+			dbType:     types.DBTypeMySQL,
+			resourceID: atContextTestResourceID,
+			metaCache:  meta,
+		},
+		dbType: types.DBTypeMySQL,
+		dbName: "seata_client",
+	}})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	ctx := atContextWithXID("bound-xid")
+	const businessSQL = "SELECT balance FROM account WHERE id = ? FOR UPDATE"
+	const followUpSQL = "SELECT 1"
+	args := []driver.NamedValue{{Ordinal: 1, Value: int64(1)}}
+	ordinaryCloseErr := errors.New("rows close failed")
+
+	targetTx := mock.NewMockTestDriverTx(ctrl)
+	businessRows := mock.NewMockTestDriverRows(ctrl)
+	followUpRows := &batchATRows{columns: []string{"val"}, data: [][]driver.Value{{int64(1)}}}
+
+	expectATContextTable(t, meta, types.DBTypeMySQL, targetConn)
+	var execCalls atomic.Int32
+	gomock.InOrder(
+		targetConn.EXPECT().BeginTx(ctx, gomock.Any()).Times(1).Return(targetTx, nil),
+		targetConn.EXPECT().ExecContext(ctx, gomock.Any(), nil).Times(1).DoAndReturn(
+			func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+				require.True(t, strings.HasPrefix(query, "SAVEPOINT "), query)
+				return driver.ResultNoRows, nil
+			},
+		),
+		targetConn.EXPECT().QueryContext(ctx, gomock.Not(businessSQL), args).Times(1).
+			Return(&batchATRows{columns: []string{"id"}, data: [][]driver.Value{{int64(1)}}}, nil),
+		targetConn.EXPECT().QueryContext(ctx, businessSQL, args).Times(1).DoAndReturn(
+			func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+				execCalls.Add(1)
+				return businessRows, nil
+			},
+		),
+		manager.EXPECT().LockQuery(ctx, rm.LockQueryParam{
+			BranchType: branch.BranchTypeAT,
+			ResourceId: atContextTestResourceID,
+			Xid:        "bound-xid",
+			LockKeys:   "account:1",
+		}).Times(1).Return(false, nil),
+		businessRows.EXPECT().Close().Times(1).Return(ordinaryCloseErr),
+		targetConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), nil).Times(1).DoAndReturn(
+			func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+				require.True(t, strings.HasPrefix(query, "ROLLBACK TO SAVEPOINT "), query)
+				return driver.ResultNoRows, nil
+			},
+		),
+		targetConn.EXPECT().QueryContext(ctx, followUpSQL, []driver.NamedValue{}).Times(1).Return(followUpRows, nil),
+		targetTx.EXPECT().Rollback().Times(1).Return(nil),
+	)
+	targetTx.EXPECT().Commit().Times(0)
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	rows, err := tx.QueryContext(ctx, businessSQL, int64(1))
+	require.Nil(t, rows)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ordinaryCloseErr)
+	require.ErrorContains(t, err, "lock conflict error")
+	require.NotErrorIs(t, err, driver.ErrBadConn)
+	require.Equal(t, int32(1), execCalls.Load())
+
+	// The caller-managed transaction and underlying connection must remain usable.
+	followUp, err := tx.QueryContext(ctx, followUpSQL)
+	require.NoError(t, err)
+	require.True(t, followUp.Next())
+	var val int64
+	require.NoError(t, followUp.Scan(&val))
+	require.EqualValues(t, 1, val)
+	require.NoError(t, followUp.Close())
+
+	require.NoError(t, tx.Rollback())
+}
+
+func TestATContextSelectForUpdateOrdinarySavepointRollbackInvalidatesCallerTx(t *testing.T) {
+	prevLockConfig := atexec.LockConfig
+	atexec.LockConfig = rm.LockConfig{
+		RetryTimes:    3,
+		RetryInterval: time.Millisecond,
+	}
+	t.Cleanup(func() { atexec.LockConfig = prevLockConfig })
+
+	ctrl := gomock.NewController(t)
+	targetConn := mock.NewMockTestDriverConn(ctrl)
+	var closeCount atomic.Int32
+	targetConn.EXPECT().Close().Times(1).DoAndReturn(func() error {
+		closeCount.Add(1)
+		return nil
+	})
+	target := mock.NewMockTestDriverConnector(ctrl)
+	target.EXPECT().Connect(gomock.Any()).Times(1).Return(targetConn, nil)
+
+	manager := mock.NewMockDataSourceManager(ctrl)
+	manager.SetBranchType(branch.BranchTypeAT)
+	registerResourceManagerForTest(t, manager)
+
+	meta := mock.NewMockTableMetaCache(ctrl)
+	db := sql.OpenDB(&seataATConnector{seataConnector: &seataConnector{
+		target: target,
+		res: &DBResource{
+			dbType:     types.DBTypeMySQL,
+			resourceID: atContextTestResourceID,
+			metaCache:  meta,
+		},
+		dbType: types.DBTypeMySQL,
+		dbName: "seata_client",
+	}})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	ctx := atContextWithXID("bound-xid")
+	const businessSQL = "SELECT balance FROM account WHERE id = ? FOR UPDATE"
+	args := []driver.NamedValue{{Ordinal: 1, Value: int64(1)}}
+	savepointRollErr := errors.New("savepoint does not exist")
+
+	targetTx := mock.NewMockTestDriverTx(ctrl)
+	businessRows := mock.NewMockTestDriverRows(ctrl)
+	expectATContextTable(t, meta, types.DBTypeMySQL, targetConn)
+	gomock.InOrder(
+		targetConn.EXPECT().BeginTx(ctx, gomock.Any()).Times(1).Return(targetTx, nil),
+		targetConn.EXPECT().ExecContext(ctx, gomock.Any(), nil).Times(1).DoAndReturn(
+			func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+				require.True(t, strings.HasPrefix(query, "SAVEPOINT "), query)
+				return driver.ResultNoRows, nil
+			},
+		),
+		targetConn.EXPECT().QueryContext(ctx, gomock.Not(businessSQL), args).Times(1).
+			Return(&batchATRows{columns: []string{"id"}, data: [][]driver.Value{{int64(1)}}}, nil),
+		targetConn.EXPECT().QueryContext(ctx, businessSQL, args).Times(1).Return(businessRows, nil),
+		manager.EXPECT().LockQuery(ctx, rm.LockQueryParam{
+			BranchType: branch.BranchTypeAT,
+			ResourceId: atContextTestResourceID,
+			Xid:        "bound-xid",
+			LockKeys:   "account:1",
+		}).Times(1).Return(false, nil),
+		businessRows.EXPECT().Close().Times(1).Return(nil),
+		targetConn.EXPECT().ExecContext(gomock.Any(), gomock.Any(), nil).Times(1).DoAndReturn(
+			func(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+				require.True(t, strings.HasPrefix(query, "ROLLBACK TO SAVEPOINT "), query)
+				return driver.ResultNoRows, savepointRollErr
+			},
+		),
+		targetTx.EXPECT().Rollback().Times(1).Return(nil),
+	)
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	rows, err := tx.QueryContext(ctx, businessSQL, int64(1))
+	require.Nil(t, rows)
+	require.ErrorIs(t, err, savepointRollErr)
+	require.ErrorContains(t, err, "lock conflict error")
+	require.NotErrorIs(t, err, driver.ErrBadConn)
+
+	// Connection was invalidated by failed savepoint rollback, blocking further tx work.
+	_, err = tx.QueryContext(ctx, "SELECT 1")
+	require.ErrorIs(t, err, driver.ErrBadConn)
+
+	require.NoError(t, tx.Rollback())
+	require.Equal(t, int32(1), closeCount.Load())
+}
+
+func TestATContextSelectForUpdatePreExecutionBadConnRetries(t *testing.T) {
+	prevLockConfig := atexec.LockConfig
+	atexec.LockConfig = rm.LockConfig{
+		RetryTimes:    1,
+		RetryInterval: time.Millisecond,
+	}
+	t.Cleanup(func() { atexec.LockConfig = prevLockConfig })
+
+	ctrl := gomock.NewController(t)
+	conn1 := mock.NewMockTestDriverConn(ctrl)
+	conn2 := mock.NewMockTestDriverConn(ctrl)
+	tx1 := mock.NewMockTestDriverTx(ctrl)
+	tx2 := mock.NewMockTestDriverTx(ctrl)
+
+	target := mock.NewMockTestDriverConnector(ctrl)
+	gomock.InOrder(
+		target.EXPECT().Connect(gomock.Any()).Times(1).Return(conn1, nil),
+		target.EXPECT().Connect(gomock.Any()).Times(1).Return(conn2, nil),
+	)
+
+	manager := mock.NewMockDataSourceManager(ctrl)
+	manager.SetBranchType(branch.BranchTypeAT)
+	registerResourceManagerForTest(t, manager)
+
+	meta := mock.NewMockTableMetaCache(ctrl)
+	db := sql.OpenDB(&seataATConnector{seataConnector: &seataConnector{
+		target: target,
+		res: &DBResource{
+			dbType:     types.DBTypeMySQL,
+			resourceID: atContextTestResourceID,
+			metaCache:  meta,
+		},
+		dbType: types.DBTypeMySQL,
+		dbName: "seata_client",
+	}})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	ctx := atContextWithXID("bound-xid")
+	const businessSQL = "SELECT balance FROM account WHERE id = ? FOR UPDATE"
+	args := []driver.NamedValue{{Ordinal: 1, Value: int64(1)}}
+
+	tableKey := types.TableMetaKey{DBName: "seata_client", TableName: "account"}
+	table, err := (batchATTableCache{}).GetTableMeta(context.Background(), tableKey)
+	require.NoError(t, err)
+	meta.EXPECT().ResolveTableMetaKey(gomock.Any(), conn1, types.TableRef{TableName: "account"}).Times(1).Return(tableKey, nil)
+	meta.EXPECT().ResolveTableMetaKey(gomock.Any(), conn2, types.TableRef{TableName: "account"}).Times(1).Return(tableKey, nil)
+	meta.EXPECT().GetTableMeta(gomock.Any(), tableKey).Times(2).Return(table, nil)
+	gomock.InOrder(
+		conn1.EXPECT().BeginTx(ctx, gomock.Any()).Times(1).Return(tx1, nil),
+		conn1.EXPECT().ExecContext(ctx, gomock.Any(), nil).Times(1).Return(nil, driver.ErrBadConn),
+		tx1.EXPECT().Rollback().Times(1).Return(nil),
+		conn1.EXPECT().Close().Times(1).Return(nil),
+		conn2.EXPECT().BeginTx(ctx, gomock.Any()).Times(1).Return(tx2, nil),
+		conn2.EXPECT().ExecContext(ctx, gomock.Any(), nil).Times(1).Return(driver.ResultNoRows, nil),
+		conn2.EXPECT().QueryContext(ctx, gomock.Not(businessSQL), args).Times(1).
+			Return(&batchATRows{columns: []string{"id"}, data: [][]driver.Value{{int64(1)}}}, nil),
+		conn2.EXPECT().QueryContext(ctx, businessSQL, args).Times(1).
+			Return(&batchATRows{columns: []string{"balance"}, data: [][]driver.Value{{int64(100)}}}, nil),
+		manager.EXPECT().LockQuery(ctx, rm.LockQueryParam{
+			BranchType: branch.BranchTypeAT,
+			ResourceId: atContextTestResourceID,
+			Xid:        "bound-xid",
+			LockKeys:   "account:1",
+		}).Times(1).Return(true, nil),
+		tx2.EXPECT().Commit().Times(1).Return(nil),
+		conn2.EXPECT().ResetSession(gomock.Any()).AnyTimes().Return(nil),
+		conn2.EXPECT().Close().Times(1).Return(nil),
+	)
+
+	rows, err := db.QueryContext(ctx, businessSQL, int64(1))
+	require.NoError(t, err)
+	require.True(t, rows.Next())
+	var balance int64
+	require.NoError(t, rows.Scan(&balance))
+	require.EqualValues(t, 100, balance)
+	require.NoError(t, rows.Close())
 }
