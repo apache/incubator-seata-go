@@ -472,11 +472,11 @@ func TestSelectForUpdateExecutor_LockLifecycle(t *testing.T) {
 		{name: "immediate_success_autocommit", dbType: types.DBTypeMySQL, autoCommit: true, retryTimes: 3, lockResults: []bool{true}},
 		{name: "immediate_success_caller_tx", dbType: types.DBTypeMySQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{true}},
 		{name: "conflict_then_success_autocommit", dbType: types.DBTypeMySQL, autoCommit: true, supportsSavepoints: false, retryTimes: 3, lockResults: []bool{false, true}},
-		{name: "conflict_then_success_caller_tx_mysql", dbType: types.DBTypeMySQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{false, true}},
+		{name: "conflict_propagates_caller_tx_mysql", dbType: types.DBTypeMySQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{false}, wantErr: lockConflictError},
 		{name: "conflict_then_success_caller_tx_postgres", dbType: types.DBTypePostgreSQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{false, true}},
 		{name: "multiple_conflicts_then_success", dbType: types.DBTypeMySQL, autoCommit: true, retryTimes: 4, lockResults: []bool{false, false, true}},
 		{name: "retry_exhaustion_autocommit", dbType: types.DBTypeMySQL, autoCommit: true, retryTimes: 3, lockResults: []bool{false, false, false}, wantErr: lockConflictError},
-		{name: "retry_exhaustion_caller_tx", dbType: types.DBTypeMySQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{false, false, false}, wantErr: lockConflictError},
+		{name: "retry_exhaustion_caller_tx_postgres", dbType: types.DBTypePostgreSQL, autoCommit: false, supportsSavepoints: true, retryTimes: 3, lockResults: []bool{false, false, false}, wantErr: lockConflictError},
 		{name: "zero_retry_times_fails_fast", dbType: types.DBTypeMySQL, autoCommit: true, retryTimes: 0, lockResults: []bool{false}, wantErr: lockConflictError},
 	}
 

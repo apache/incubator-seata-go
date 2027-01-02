@@ -59,10 +59,20 @@ type rowsCloseError struct{ cause error }
 func (e rowsCloseError) Error() string { return e.cause.Error() }
 func (e rowsCloseError) Unwrap() error { return e.cause }
 
-// shouldRetryLockConflict reports whether a SELECT ... FOR UPDATE attempt
-// failed only because the global lock is held by another transaction.
-// Those failures are transient and should be retried with backoff until
-// the lock config expires; every other error should fail fast.
+// CanRetryLockConflict reports whether err represents a clean global lock conflict
+// that may be retried without bypassing post-execution cleanup guards.
+func CanRetryLockConflict(err error) bool {
+	var (
+		closeErr     rowsCloseError
+		nonRetryable types.NonRetryableError
+		unsafeConn   types.UnsafeConnectionError
+	)
+	return shouldRetryLockConflict(err) &&
+		!errors.As(err, &closeErr) &&
+		!errors.As(err, &nonRetryable) &&
+		!errors.As(err, &unsafeConn)
+}
+
 func shouldRetryLockConflict(err error) bool {
 	return errors.Is(err, lockConflictError)
 }
@@ -137,6 +147,16 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 		}
 		retryInterval = s.cfg.RetryInterval
 	}
+	if !originalAutoCommit {
+		dbType := effectiveDBType(s.execContext.DBType)
+		if (s.execContext.TxCtx != nil && s.execContext.TxCtx.GlobalLockRequire) ||
+			dbType == types.DBTypeMySQL || dbType == types.DBTypeMARIADB {
+			// Framework-created transactions retry at the ATConn layer after a full
+			// rollback; caller-managed MySQL/InnoDB transactions retain row locks on
+			// ROLLBACK TO SAVEPOINT, so propagate the conflict immediately.
+			maxRetries = 1
+		}
+	}
 
 	log.Infof("creating backoff config")
 	bf := backoff.New(ctx, backoff.Config{
@@ -149,8 +169,7 @@ func (s *selectForUpdateExecutor) ExecContext(ctx context.Context, f exec.Callba
 	for bf.Ongoing() {
 		log.Infof("calling doExecContext")
 		result, err = s.doExecContext(ctx, f)
-		var closeErr rowsCloseError
-		if err == nil || !shouldRetryLockConflict(err) || errors.As(err, &closeErr) {
+		if err == nil || !CanRetryLockConflict(err) {
 			break
 		}
 		// Roll back the failed attempt before backoff; for caller-owned transactions
