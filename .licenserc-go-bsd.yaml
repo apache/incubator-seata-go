@@ -31,4 +31,5 @@ header:
     - 'pkg/datasource/sql/util/convert.go'
     - 'pkg/datasource/sql/util/ctxutil.go'
     - 'pkg/datasource/sql/util/sql.go'
+    - 'pkg/util/convert/convert.go'
   comment: never
