@@ -19,6 +19,7 @@ package types
 
 import (
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -275,3 +276,23 @@ func NewResult(opts ...Option) ExecResult {
 
 	panic("not expect result, impossible run into here")
 }
+
+// NonRetryableError wraps an AT execution or cleanup error so database/sql
+// does not treat it as driver.ErrBadConn and replay the operation.
+type NonRetryableError struct{ Cause error }
+
+func (e NonRetryableError) Error() string { return e.Cause.Error() }
+
+func (e NonRetryableError) Is(target error) bool {
+	return target != driver.ErrBadConn && errors.Is(e.Cause, target)
+}
+
+func (e NonRetryableError) As(target any) bool { return errors.As(e.Cause, target) }
+
+// UnsafeConnectionError marks an error whose underlying transaction or
+// connection state is unsafe to reuse, even if it does not match driver.ErrBadConn.
+type UnsafeConnectionError struct{ Cause error }
+
+func (e UnsafeConnectionError) Error() string { return e.Cause.Error() }
+
+func (e UnsafeConnectionError) Unwrap() error { return e.Cause }

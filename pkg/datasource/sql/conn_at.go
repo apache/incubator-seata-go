@@ -26,23 +26,17 @@ import (
 	"strings"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
+	atexec "seata.apache.org/seata-go/v2/pkg/datasource/sql/exec/at"
 	sqlparser "seata.apache.org/seata-go/v2/pkg/datasource/sql/parser"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/util"
 	"seata.apache.org/seata-go/v2/pkg/tm"
+	"seata.apache.org/seata-go/v2/pkg/util/backoff"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
 
-// nonRetryableATError preserves the commit error without exposing the retry signal to database/sql.
-type nonRetryableATError struct{ cause error }
-
-func (e nonRetryableATError) Error() string { return e.cause.Error() }
-
-func (e nonRetryableATError) Is(target error) bool {
-	return target != driver.ErrBadConn && errors.Is(e.cause, target)
-}
-
-func (e nonRetryableATError) As(target any) bool { return errors.As(e.cause, target) }
+// nonRetryableATError preserves the error without exposing the retry signal to database/sql.
+type nonRetryableATError = types.NonRetryableError
 
 // ATConn is a database connection proxy for AT transactions.
 // Conn is assumed to be stateful.
@@ -156,7 +150,18 @@ func (c *ATConn) execute(ctx context.Context, query string, args []driver.NamedV
 		return nil, err
 	}
 	execCtx := c.newExecContext(c.txCtx, query, nil, args)
-	return executor.ExecWithNamedValue(ctx, execCtx, run)
+	ret, err := executor.ExecWithNamedValue(ctx, execCtx, run)
+	if err != nil {
+		var (
+			nonRetryable nonRetryableATError
+			unsafeConn   types.UnsafeConnectionError
+		)
+		if errors.As(err, &nonRetryable) || errors.As(err, &unsafeConn) {
+			c.invalidate()
+		}
+		return nil, err
+	}
+	return ret, nil
 }
 
 // Begin starts a local transaction with the same connection state as BeginTx.
@@ -228,26 +233,31 @@ func (c *ATConn) beginATExecution(ctx context.Context) (driver.Tx, error) {
 	return nil, nil
 }
 
+func lockConflictBackoffConfig() backoff.Config {
+	maxRetries := 1
+	if atexec.LockConfig.RetryTimes > 0 {
+		maxRetries = atexec.LockConfig.RetryTimes
+	}
+	return backoff.Config{
+		MaxRetries: maxRetries,
+		MinBackoff: atexec.LockConfig.RetryInterval,
+		MaxBackoff: atexec.LockConfig.RetryInterval,
+	}
+}
+
 // createTxAndExecIfNeeded creates a transaction for execution context and commits it after execution
 func (c *ATConn) createTxAndExecIfNeeded(ctx context.Context, f func() (types.ExecResult, error)) (types.ExecResult, error) {
-	tx, err := c.beginATExecution(ctx)
+	tx, ret, err := c.executeWithCreatedTx(ctx, f)
 	if err != nil {
 		return nil, err
-	}
-	if tx != nil {
-		defer c.rollbackOnPanic(tx)
-	}
-
-	ret, err := f()
-	if err != nil {
-		return nil, c.rollbackCreatedTx(tx, err)
 	}
 
 	// For ExecContext, commit the transaction if it was created
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			if errors.Is(err, driver.ErrBadConn) {
-				return nil, nonRetryableATError{cause: err}
+				c.invalidate()
+				return nil, nonRetryableATError{Cause: err}
 			}
 			return nil, err
 		}
@@ -258,17 +268,9 @@ func (c *ATConn) createTxAndExecIfNeeded(ctx context.Context, f func() (types.Ex
 
 // createTxAndQueryIfNeeded creates a transaction for query context and wraps the rows to commit on close
 func (c *ATConn) createTxAndQueryIfNeeded(ctx context.Context, prepared bool, f func() (types.ExecResult, error)) (types.ExecResult, error) {
-	tx, err := c.beginATExecution(ctx)
+	tx, ret, err := c.executeWithCreatedTx(ctx, f)
 	if err != nil {
 		return nil, err
-	}
-	if tx != nil {
-		defer c.rollbackOnPanic(tx)
-	}
-
-	ret, err := f()
-	if err != nil {
-		return nil, c.rollbackCreatedTx(tx, err)
 	}
 
 	if tx != nil {
@@ -279,6 +281,57 @@ func (c *ATConn) createTxAndQueryIfNeeded(ctx context.Context, prepared bool, f 
 		return types.NewResult(types.WithRows(rows)), nil
 	}
 	return ret, nil
+}
+
+func (c *ATConn) executeWithCreatedTx(ctx context.Context, f func() (types.ExecResult, error)) (driver.Tx, types.ExecResult, error) {
+	if err := c.validateATExecutionContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	if !c.autoCommit || !tm.IsGlobalTx(ctx) {
+		ret, err := f()
+		return nil, ret, err
+	}
+
+	bf := backoff.New(ctx, lockConflictBackoffConfig())
+	var lastErr error
+	for bf.Ongoing() {
+		tx, ret, err, retryable := c.attemptCreatedTx(ctx, f)
+		if err == nil {
+			return tx, ret, nil
+		}
+		lastErr = err
+		if !retryable {
+			return nil, nil, err
+		}
+		bf.Wait()
+	}
+
+	if lastErr == nil {
+		return nil, nil, bf.Err()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(lastErr, ctxErr) {
+		return nil, nil, errors.Join(lastErr, ctxErr)
+	}
+	return nil, nil, lastErr
+}
+
+func (c *ATConn) attemptCreatedTx(ctx context.Context, f func() (types.ExecResult, error)) (driver.Tx, types.ExecResult, error, bool) {
+	tx, err := c.beginATExecution(ctx)
+	if err != nil {
+		return nil, nil, err, false
+	}
+	if tx != nil {
+		defer c.rollbackOnPanic(tx)
+	}
+
+	ret, err := f()
+	if err == nil {
+		return tx, ret, nil, false
+	}
+
+	retryable := atexec.CanRetryLockConflict(err)
+	rolledBackErr, rollbackFailed := c.rollbackCreatedTx(tx, err)
+	return nil, nil, rolledBackErr, retryable && !rollbackFailed
 }
 
 func (c *ATConn) rollbackOnPanic(tx driver.Tx) {
@@ -292,16 +345,21 @@ func (c *ATConn) rollbackOnPanic(tx driver.Tx) {
 	}
 }
 
-func (c *ATConn) rollbackCreatedTx(tx driver.Tx, execErr error) error {
+func (c *ATConn) rollbackCreatedTx(tx driver.Tx, execErr error) (error, bool) {
 	if tx == nil || execErr == nil {
-		return execErr
+		return execErr, false
 	}
 
 	rollbackErr := tx.Rollback()
 	if rollbackErr != nil {
 		log.Errorf("conn at rollback error:%v", rollbackErr)
-		return errors.Join(execErr, rollbackErr)
+		c.invalidate()
+		joined := errors.Join(execErr, rollbackErr)
+		if errors.Is(joined, driver.ErrBadConn) {
+			return nonRetryableATError{Cause: joined}, true
+		}
+		return joined, true
 	}
 
-	return execErr
+	return execErr, false
 }
