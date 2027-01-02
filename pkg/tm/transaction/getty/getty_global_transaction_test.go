@@ -24,6 +24,7 @@ import (
 
 	"seata.apache.org/seata-go/v2/pkg/protocol/message"
 	"seata.apache.org/seata-go/v2/pkg/tm"
+	"seata.apache.org/seata-go/v2/pkg/tm/transaction/endphase"
 	getty2 "seata.apache.org/seata-go/v2/pkg/tm/transaction/getty"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 
@@ -368,11 +369,17 @@ func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
 			},
 		}
 	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
 	gts := []struct {
 		name          string
 		gtx           tm.GlobalTransaction
+		ctx           context.Context
 		wantErrString string
 		wantCalls     int
+		wantErrIs     error
 		wantStatus    message.GlobalStatus
 		send          remotingClientFunc
 	}{
@@ -383,6 +390,28 @@ func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
 				TxRole: tm.Launcher,
 			},
 			wantErrString: "GlobalReport xid should not be empty",
+		},
+		{
+			name: "expired context",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			ctx:       expiredCtx,
+			wantErrIs: context.DeadlineExceeded,
+		},
+		{
+			name: "canceled context",
+			gtx: tm.GlobalTransaction{
+				TxName:   "DefaultTx",
+				TxRole:   tm.Launcher,
+				Xid:      "123456",
+				TxStatus: message.GlobalStatusCommitted,
+			},
+			ctx:       canceledCtx,
+			wantErrIs: context.Canceled,
 		},
 		{
 			name: "transport error",
@@ -406,8 +435,8 @@ func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
 				Xid:      "123456",
 				TxStatus: message.GlobalStatusCommitted,
 			},
-			wantErrString: "unexpected global report response type",
-			wantCalls:     1,
+			wantErrIs: endphase.ErrEmptyResponse,
+			wantCalls: 1,
 			send: func(msg interface{}) (interface{}, error) {
 				return nil, nil
 			},
@@ -492,9 +521,19 @@ func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
 					return v.send(msg)
 				}
 			}
+			ctx := v.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			manager := newGettyManager(t, send)
-			got, err := manager.GlobalReport(context.Background(), &v.gtx)
+			got, err := manager.GlobalReport(ctx, &v.gtx)
 			assert.Equal(t, v.wantCalls, calls)
+			if v.wantErrIs != nil {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, v.wantErrIs)
+				assert.Nil(t, got)
+				return
+			}
 			if v.wantErrString != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), v.wantErrString)
@@ -507,4 +546,12 @@ func TestGettyGlobalTransactionGlobalReport(t *testing.T) {
 			assert.Equal(t, v.wantStatus, resp.GlobalStatus)
 		})
 	}
+}
+
+func TestGettyGlobalTransactionGlobalReportNilTransaction(t *testing.T) {
+	manager := newGettyManager(t, nil)
+	got, err := manager.GlobalReport(context.Background(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "GlobalReport xid should not be empty")
+	assert.Nil(t, got)
 }

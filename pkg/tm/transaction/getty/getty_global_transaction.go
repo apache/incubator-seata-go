@@ -193,19 +193,25 @@ func (g *GettyGlobalTransactionManager) Rollback(ctx context.Context, gtr *tm.Gl
 	return nil
 }
 
+// GlobalReport reports the final status of the global transaction to the TC.
 func (g *GettyGlobalTransactionManager) GlobalReport(ctx context.Context, gtr *tm.GlobalTransaction) (interface{}, error) {
 	if gtr == nil || gtr.Xid == "" {
 		return nil, fmt.Errorf("GlobalReport xid should not be empty")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	req := message.GlobalReportRequest{
 		AbstractGlobalEndRequest: message.AbstractGlobalEndRequest{Xid: gtr.Xid},
 		GlobalStatus:             gtr.TxStatus,
 	}
+
 	res, err := g.client().SendSyncRequest(req)
-	if err != nil {
-		log.Warnf("send global report request failed, xid %s, error %v", gtr.Xid, err)
-		return nil, err
+	if endErr := endphase.Err(ctx, err, nil, res); endErr != nil {
+		log.Warnf("send global report request failed, xid %s, error %v", gtr.Xid, endErr)
+		return nil, endErr
 	}
 
 	resp, ok := res.(message.GlobalReportResponse)
