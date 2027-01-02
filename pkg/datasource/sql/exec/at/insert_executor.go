@@ -25,7 +25,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/arana-db/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/datasource"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/exec"
@@ -738,6 +738,7 @@ func (i *insertExecutor) parsePkValuesFromStatement(insertStmt *ast.InsertStmt, 
 	if expectedColumns == 0 {
 		expectedColumns = len(meta.ColumnNames)
 	}
+	seenIndexes := make(map[int32]struct{})
 	for rowIndex, list := range insertStmt.Lists {
 		if len(insertStmt.Columns) == 0 && len(list) == 0 {
 			continue
@@ -747,8 +748,14 @@ func (i *insertExecutor) parsePkValuesFromStatement(insertStmt *ast.InsertStmt, 
 		}
 		for _, node := range list {
 			var indexes []int32
-			i.traversalArgs(node, &indexes)
+			if err := i.traversalArgs(node, &indexes); err != nil {
+				return nil, err
+			}
 			for _, index := range indexes {
+				if _, exists := seenIndexes[index]; exists {
+					return nil, fmt.Errorf("duplicate insert parameter index %d, param marker orders may be uninitialized", index)
+				}
+				seenIndexes[index] = struct{}{}
 				if index < 0 || int(index) >= len(nameValues) {
 					return nil, fmt.Errorf("insert parameter index %d out of range for %d arguments", index, len(nameValues))
 				}
@@ -771,7 +778,9 @@ func (i *insertExecutor) parsePkValuesFromStatement(insertStmt *ast.InsertStmt, 
 			node := list[pkIndex]
 			if _, ok := node.(ast.ParamMarkerExpr); ok {
 				var indexes []int32
-				i.traversalArgs(node, &indexes)
+				if err := i.traversalArgs(node, &indexes); err != nil {
+					return nil, err
+				}
 				if len(indexes) != 1 {
 					return nil, fmt.Errorf("primary key %s parameter position cannot be determined", pkName)
 				}

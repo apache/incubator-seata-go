@@ -25,7 +25,10 @@ import (
 	"io"
 	"testing"
 
+	aparser "github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/parser"
 	"seata.apache.org/seata-go/v2/pkg/datasource/sql/types"
@@ -226,6 +229,156 @@ func TestBuildLockKey(t *testing.T) {
 			assert.Equal(t, tt.expected, lockKeys)
 		})
 	}
+}
+
+func TestBasicUndoLogBuilder_BuildSelectArgs_ComplexAST(t *testing.T) {
+	builder := &BasicUndoLogBuilder{}
+
+	tests := []struct {
+		name     string
+		sql      string
+		args     []driver.Value
+		expected []driver.Value
+	}{
+		{
+			name:     "Binary and Between",
+			sql:      "SELECT * FROM t WHERE a = ? AND b BETWEEN ? AND ?",
+			args:     []driver.Value{1, 10, 20},
+			expected: []driver.Value{1, 10, 20},
+		},
+		{
+			name:     "In and Unary and IsNull",
+			sql:      "SELECT * FROM t WHERE id IN (?, ?) AND NOT (status = ?) AND deleted_at IS NULL",
+			args:     []driver.Value{100, 200, 1},
+			expected: []driver.Value{100, 200, 1},
+		},
+		{
+			name:     "FuncCall and Like",
+			sql:      "SELECT * FROM t WHERE name LIKE ? AND age > concat(?, ?)",
+			args:     []driver.Value{"tom%", "1", "8"},
+			expected: []driver.Value{"tom%", "1", "8"},
+		},
+		{
+			name:     "Case When Expression",
+			sql:      "SELECT * FROM t WHERE val = CASE WHEN a = ? THEN ? ELSE ? END",
+			args:     []driver.Value{1, 10, 20},
+			expected: []driver.Value{1, 10, 20},
+		},
+		{
+			name:     "Parentheses and Unary",
+			sql:      "SELECT * FROM t WHERE NOT (a = ?) AND (b = ?)",
+			args:     []driver.Value{1, 2},
+			expected: []driver.Value{1, 2},
+		},
+		{
+			name:     "Subquery in IN and Exists",
+			sql:      "SELECT * FROM t WHERE id IN (SELECT target_id FROM rel WHERE score > ?) AND EXISTS (SELECT 1 FROM t3 WHERE y = ?)",
+			args:     []driver.Value{90, 1},
+			expected: []driver.Value{90, 1},
+		},
+		{
+			name:     "From Derived Table Subquery",
+			sql:      "SELECT * FROM (SELECT id, status FROM t1 WHERE status = ?) AS tmp WHERE tmp.id = ?",
+			args:     []driver.Value{1, 100},
+			expected: []driver.Value{1, 100},
+		},
+		{
+			name:     "Pattern In with Left Parameter",
+			sql:      "SELECT * FROM t WHERE ? IN (1, 2) AND name = ?",
+			args:     []driver.Value{10, "alice"},
+			expected: []driver.Value{10, "alice"},
+		},
+		{
+			name:     "GroupBy, OrderBy and Limit",
+			sql:      "SELECT status, COUNT(*) FROM t WHERE a = ? GROUP BY IF(dept = ?, status, 0) ORDER BY b + ? LIMIT ?, ?",
+			args:     []driver.Value{10, "eng", 1, 0, 5},
+			expected: []driver.Value{10, "eng", 1, 0, 5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parseCtx, err := parser.DoParser(tt.sql)
+			assert.NoError(t, err)
+			assert.NotNil(t, parseCtx.SelectStmt)
+
+			actual, err := builder.buildSelectArgs(parseCtx.SelectStmt, tt.args)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expected, actual)
+		})
+	}
+}
+
+type orderlessUndoParamMarker struct {
+	ast.ValueExpr
+}
+
+func (m *orderlessUndoParamMarker) SetOrder(int) {}
+
+func (m *orderlessUndoParamMarker) Accept(v ast.Visitor) (ast.Node, bool) {
+	newNode, skipChildren := v.Enter(m)
+	if skipChildren {
+		return newNode, true
+	}
+	return v.Leave(newNode)
+}
+
+func TestBasicUndoLogBuilder_BuildSelectArgs_UpdateSubsetAndErrors(t *testing.T) {
+	builder := &BasicUndoLogBuilder{}
+
+	t.Run("UPDATE subset extraction skips SET arguments", func(t *testing.T) {
+		ctx, err := parser.DoParser("UPDATE t SET a = ?, b = ? WHERE id = ? AND status IN (?, ?) ORDER BY score + ? LIMIT ?")
+		require.NoError(t, err)
+		require.NotNil(t, ctx.UpdateStmt)
+
+		selStmt := &ast.SelectStmt{
+			From:    ctx.UpdateStmt.TableRefs,
+			Where:   ctx.UpdateStmt.Where,
+			OrderBy: ctx.UpdateStmt.Order,
+			Limit:   ctx.UpdateStmt.Limit,
+		}
+		allArgs := []driver.Value{"val_a", "val_b", int64(1001), 1, 2, 10, 5}
+		got, err := builder.buildSelectArgs(selStmt, allArgs)
+		require.NoError(t, err)
+		assert.Equal(t, []driver.Value{int64(1001), 1, 2, 10, 5}, got)
+	})
+
+	t.Run("out of range parameter index fails closed", func(t *testing.T) {
+		ctx, err := parser.DoParser("SELECT * FROM t WHERE a = ? AND b = ?")
+		require.NoError(t, err)
+		_, err = builder.buildSelectArgs(ctx.SelectStmt, []driver.Value{1})
+		assert.ErrorContains(t, err, "out of range")
+	})
+
+	t.Run("uninitialized duplicate marker order fails closed", func(t *testing.T) {
+		stmt, err := aparser.New().ParseOneStmt("SELECT * FROM t WHERE a = ? AND b = ?", "", "")
+		require.NoError(t, err)
+		selStmt, ok := stmt.(*ast.SelectStmt)
+		require.True(t, ok)
+		_, err = builder.buildSelectArgs(selStmt, []driver.Value{1, 2})
+		assert.ErrorContains(t, err, "duplicate parameter index 0")
+	})
+
+	t.Run("missing marker order propagates error from each clause", func(t *testing.T) {
+		bad := &orderlessUndoParamMarker{ValueExpr: ast.NewValueExpr(1, "", "")}
+		cases := []struct {
+			name string
+			stmt *ast.SelectStmt
+		}{
+			{name: "from", stmt: &ast.SelectStmt{From: &ast.TableRefsClause{TableRefs: &ast.Join{Left: &ast.TableSource{Source: &ast.TableName{}}, On: &ast.OnCondition{Expr: bad}}}}},
+			{name: "where", stmt: &ast.SelectStmt{Where: bad}},
+			{name: "group by", stmt: &ast.SelectStmt{GroupBy: &ast.GroupByClause{Items: []*ast.ByItem{{Expr: bad}}}}},
+			{name: "order by", stmt: &ast.SelectStmt{OrderBy: &ast.OrderByClause{Items: []*ast.ByItem{{Expr: bad}}}}},
+			{name: "limit offset", stmt: &ast.SelectStmt{Limit: &ast.Limit{Offset: bad}}},
+			{name: "limit count", stmt: &ast.SelectStmt{Limit: &ast.Limit{Count: bad}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := builder.buildSelectArgs(tc.stmt, []driver.Value{1})
+				assert.ErrorContains(t, err, "param marker order missing")
+			})
+		}
+	})
 }
 
 // Only database I/O is replaced. Parsing, image building, lock generation

@@ -112,13 +112,20 @@ func TestATContextRejectsConflictingXIDBeforeSQL(t *testing.T) {
 					conflictCtx := atContextWithXID("different-xid")
 					_, err = tx.ExecContext(conflictCtx, "UPDATE account SET balance = 10 WHERE id = 1")
 					require.ErrorIs(t, err, ErrATTransactionContextConflict)
-					_, err = tx.QueryContext(conflictCtx, query)
+					rows, err := tx.QueryContext(conflictCtx, query)
+					if rows != nil {
+						defer rows.Close()
+					}
 					require.ErrorIs(t, err, ErrATTransactionContextConflict)
 
 					boundStmt := tx.StmtContext(tc.beginCtx, stmt)
+					defer boundStmt.Close()
 					_, err = boundStmt.ExecContext(conflictCtx)
 					require.ErrorIs(t, err, ErrATTransactionContextConflict)
-					_, err = boundStmt.QueryContext(conflictCtx)
+					boundRows, err := boundStmt.QueryContext(conflictCtx)
+					if boundRows != nil {
+						defer boundRows.Close()
+					}
 					require.ErrorIs(t, err, ErrATTransactionContextConflict)
 
 					const txQuery = "SELECT 2"
@@ -128,6 +135,7 @@ func TestATContextRejectsConflictingXIDBeforeSQL(t *testing.T) {
 					txStmt.EXPECT().Close().Times(1).Return(nil)
 					preparedInTx, err := tx.PrepareContext(tc.beginCtx, txQuery)
 					require.NoError(t, err)
+					defer preparedInTx.Close()
 					_, err = preparedInTx.ExecContext(conflictCtx)
 					require.ErrorIs(t, err, ErrATTransactionContextConflict)
 

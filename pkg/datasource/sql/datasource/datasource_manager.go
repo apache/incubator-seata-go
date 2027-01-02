@@ -27,9 +27,6 @@ import (
 
 func GetDataSourceManager(branchType branch.BranchType) DataSourceManager {
 	resourceManager := rm.GetRmCacheInstance().GetResourceManager(branchType)
-	if resourceManager == nil {
-		return nil
-	}
 	if d, ok := resourceManager.(DataSourceManager); ok {
 		return d
 	}
